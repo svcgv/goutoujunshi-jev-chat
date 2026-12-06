@@ -23,3 +23,8 @@ dist/
 
 # The raw research workspace is intentionally not part of the distributable skill.
 /恋爱知识库/
+
+# Local DeepSeek Harness project configuration
+/AGENTS.md
+/LEADER.md
+/SLOTS.md

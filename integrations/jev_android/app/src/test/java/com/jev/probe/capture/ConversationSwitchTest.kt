@@ -77,6 +77,12 @@ class ConversationSwitchTest {
             incomingMessages = listOf("文档发我", "好的", "收到")))
     }
 
+    @Test fun oneGenericSharedLineDoesNotCarryTheOldObjectIntoANewChat() {
+        assertTrue(ConversationSwitch.isDifferentByMessages(
+            trackedMessages = listOf("在吗", "周末要不要去那家咖啡店"),
+            incomingMessages = listOf("在吗", "明天把合同发给我")))
+    }
+
     @Test fun emptyInputsNeverClaimASwitch() {
         assertFalse(ConversationSwitch.isDifferentByMessages(emptyList(), listOf("你好")))
         assertFalse(ConversationSwitch.isDifferentByMessages(listOf("你好"), emptyList()))

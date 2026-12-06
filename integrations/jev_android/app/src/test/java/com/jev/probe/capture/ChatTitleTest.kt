@@ -42,6 +42,18 @@ class ChatTitleTest {
         assertNull(ChatTitle.pick(listOf("   " to 150)))
     }
 
+    @Test fun contentDescriptionCanCarryTheAccessibleTitle() {
+        assertEquals("林一", ChatTitle.fromNode(null, "林一"))
+        assertEquals("林一", ChatTitle.fromNode("  ", "林一"))
+    }
+
+    @Test fun visibleTextWinsButChromeIsNeverATitle() {
+        assertEquals("林一", ChatTitle.fromNode("林一", "更多信息"))
+        assertEquals("林一", ChatTitle.fromNode("返回", "林一"))
+        assertNull(ChatTitle.fromNode(null, "返回"))
+        assertNull(ChatTitle.fromNode("微信", null))
+    }
+
     @Test fun theFirstPlausibleLineWinsInBandOrder() {
         // Lines are supplied top-to-bottom; the title is the topmost real one.
         assertEquals("张三", ChatTitle.pick(listOf("更多信息" to 140, "张三" to 150, "李四" to 160)))

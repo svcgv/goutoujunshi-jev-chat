@@ -35,6 +35,8 @@ The [post-merge main run](https://github.com/shengjidaguai-china/goutoujunshi-je
 
 Android remains a preview. This fork adds experimental WeChat one-to-one capture and explicit contact binding. Automated tests cover the updated logic; overlay focus, device capture support, and actual model compatibility still require device-level validation. Requests already sent to a provider cannot be recalled; disabling cancels subsequent steps and discards stale results.
 
+The current source version is `0.1.23-preview` (version code 23). Existing Release version numbers and APK links below are retained as published history; build the current source using the [Android guide](integrations/jev_android/README.md).
+
 ## Mac, Windows, and Android preview packages
 
 Download the file for your platform from [GitHub Releases](https://github.com/shengjidaguai-china/goutoujunshi-jev-chat/releases/latest). Extract the full Windows ZIP before launching its executable. Build logs are available on the [GitHub Actions build page](https://github.com/shengjidaguai-china/goutoujunshi-jev-chat/actions/workflows/platform-build.yml).

@@ -76,7 +76,7 @@ internal fun findTitleInActionBar(
     while (stack.isNotEmpty() && guard < 5000) {
         guard++
         val node = stack.removeLast()
-        val text = node.text?.toString()
+        val text = ChatTitle.fromNode(node.text?.toString(), node.contentDescription?.toString())
         if (!text.isNullOrBlank() && text.length <= 24 && !looksLikeTimestamp(text)) {
             val b = Rect(); node.getBoundsInScreen(b)
             if (b.bottom in 1 until actionBarMax && b.centerX() in minCenterX..maxCenterX) {
@@ -132,7 +132,7 @@ internal fun findWeChatTitle(
     while (stack.isNotEmpty() && guard < 5000) {
         guard++
         val node = stack.removeLast()
-        val text = node.text?.toString()
+        val text = ChatTitle.fromNode(node.text?.toString(), node.contentDescription?.toString())
         // Never take message content as the conversation name. On a real WeChat
         // chat screen the only short text above the bubbles can be a mini-program
         // card title ("小程序"), which used to be captured as the contact name and
@@ -293,7 +293,9 @@ class QQAdapter : ChatAppAdapter {
                 }
             }
             if (!hasInput && id == INPUT_ID) hasInput = true
-            if (id == TITLE_ID && title == null) text?.let { if (it.isNotBlank()) title = it }
+            if (id == TITLE_ID && title == null) {
+                title = ChatTitle.fromNode(text, node.contentDescription?.toString())
+            }
             for (i in node.childCount - 1 downTo 0) node.getChild(i)?.let { stack.addLast(it) }
         }
         if (bubbles.isEmpty() && !hasInput) return null

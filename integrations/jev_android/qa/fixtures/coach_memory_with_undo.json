@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "enabled": true,
+  "paused": false,
+  "items": [
+    {
+      "id": "qa-memory-001",
+      "scope": "OBJECT",
+      "subjectId": "person-lin",
+      "field": "stage",
+      "value": "互相了解",
+      "sourceType": "user_report",
+      "sourceRef": "user:turn",
+      "occurredAt": "2026-12-04",
+      "confidence": "medium",
+      "updatedAt": 1796358000
+    }
+  ],
+  "undo": [
+    []
+  ]
+}

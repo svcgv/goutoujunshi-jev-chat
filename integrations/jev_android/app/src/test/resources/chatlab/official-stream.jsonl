@@ -1,0 +1,6 @@
+{ "_type" : "header" , "chatlab" :{ "version" : "0.0.2" , "exportedAt" : 1703001600 }, "meta" :{ "name" : "技术交流群" , "platform" : "qq" , "type" : "group" }}
+{ "_type" : "member" , "platformId" : "123456" , "accountName" : "张三" , "groupNickname" : "群主" , "roles" :[{ "id" : "owner" }] }
+{ "_type" : "member" , "platformId" : "789012" , "accountName" : "李四" }
+{ "_type" : "message" , "platformMessageId" : "msg_001" , "sender" : "123456" , "accountName" : "张三" , "groupNickname" : "群主" , "timestamp" : 1703001600 , "type" : 0 , "content" : "大家好！" }
+{ "_type" : "message" , "sender" : "789012" , "accountName" : "李四" , "timestamp" : 1703001610 , "type" : 0 , "content" : "你好！" }
+{ "_type" : "message" , "sender" : "123456" , "accountName" : "张三" , "groupNickname" : "群主" , "timestamp" : 1703001620 , "type" : 1 , "content" : "[图片]" }

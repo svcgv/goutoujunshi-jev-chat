@@ -22,4 +22,33 @@ class OverlayVisibilityTest {
         assertFalse(OverlayVisibility.panelVisible(expanded = true, hiddenForShot = true))
         assertTrue(OverlayVisibility.panelVisible(expanded = true, hiddenForShot = false))
     }
+
+    @Test fun leavingWechatOrQqHidesBothSurfacesEvenWhenExpanded() {
+        assertFalse(OverlayVisibility.bubbleVisible(
+            hiddenForShot = false,
+            foregroundAllowed = false
+        ))
+        assertFalse(OverlayVisibility.panelVisible(
+            expanded = true,
+            hiddenForShot = false,
+            foregroundAllowed = false
+        ))
+    }
+
+    @Test fun wechatAndQqMayShowTheBubbleButThePanelStillNeedsAUserTap() {
+        assertTrue(OverlayVisibility.bubbleVisible(
+            hiddenForShot = false,
+            foregroundAllowed = true
+        ))
+        assertFalse(OverlayVisibility.panelVisible(
+            expanded = false,
+            hiddenForShot = false,
+            foregroundAllowed = true
+        ))
+        assertTrue(OverlayVisibility.panelVisible(
+            expanded = true,
+            hiddenForShot = false,
+            foregroundAllowed = true
+        ))
+    }
 }

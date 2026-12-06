@@ -9,6 +9,7 @@ import com.jev.probe.core.ModelProtocol
 import com.jev.probe.core.kb.ChatContext
 import com.jev.probe.core.skill.SkillDigest
 import com.jev.probe.coach.CoachCandidate
+import com.jev.probe.coach.CoachReference
 import com.jev.probe.coach.CoachRequest
 import com.jev.probe.coach.CoachResponse
 import com.jev.probe.coach.CoachTask
@@ -79,13 +80,14 @@ class ReplyClient(
             CoachTask.REPLY -> "用户需要回复当前对话。第一候选必须是可直接发送的成品；最多再给两条确有不同取舍的候选。"
             CoachTask.OPEN -> "用户要主动发起聊天。先确定初识、日常或重新联系；没有可靠共同经历时不得编造。"
             CoachTask.END -> "用户要暂时离开当前会话。只生成低压力、真实、可恢复的离场话术；不得编造具体借口，也不得引导结束关系或减少投入。"
-            CoachTask.CONSULT -> "用户要完整咨询。先接住情绪，再分事实、推测、未知，最后给一个首选和可执行的小动作。"
+            CoachTask.CONSULT -> "用户要完整咨询。先接住情绪，区分事实、推测与未知，评估互惠、边界和现实可行性，给出首选、理由、可执行的小动作、观察窗口与停止条件。涉及多个对象时先逐一独立分析，再比较各自的互惠、风险和机会成本，不能混淆对象的事实。"
         }
         val relationship = request.relationship.ifBlank { ctx?.contact?.relationship.orEmpty() }
-        val digest = context?.let {
-            SkillDigest.forPrompt(it, snapshot, relationship, ctx, prefs, request.task,
+        val digestBlock = context?.let {
+            SkillDigest.coachDigest(it, snapshot, relationship, ctx, prefs, request.task,
                 request.userGoal, request.endMode.wire, request.memoryContext)
-        }.orEmpty()
+        }
+        val digest = digestBlock?.formatted.orEmpty()
         val contextBlock = knowledgeBlock(relationship, ctx)
         val background = request.background.ifBlank { contextBlock }
         val decisionLine = "主策略=${decision.strategy}；停止联系=${decision.boundary}；安全风险=${decision.safety}；" +
@@ -100,6 +102,7 @@ class ReplyClient(
             "关系：$relationship\n任务规则：$taskRules\n本轮咨询：${request.userGoal}\n" +
             "军师判断（模型推测）：$decisionLine\n" +
             (if (request.memoryContext.isNotBlank()) request.memoryContext + "\n" else "") +
+            (if (request.evidenceContext.isNotBlank()) "已核对的历史材料，编号用于回看原文：\n${request.evidenceContext}\n" else "") +
             "更早的咨询：\n${history.ifBlank { "（无）" }}\n\n" +
             "当前已核对对话：\n$convo\n\n" +
             "严格输出 JSON 对象，不要 Markdown 围栏。字段：consultation（给用户看的完整建议），" +
@@ -107,15 +110,19 @@ class ReplyClient(
             "timing, positive, ambiguous, no_reply, rejection（均为字符串），" +
             "memory_updates（数组，每项 scope/subject_id/field/value/source_type/source_ref/occurred_at/confidence）。" +
             "memory_updates 只提出会影响未来建议的稳定事实、关键事件或带置信度的暂定解释；" +
+            "模型只可提出 event 或 hypothesis，source_ref 必须使用本轮已核对编号，例如 msg:3。" +
             "不得把对象人格、爱意、忠诚或未来意图写成事实，不得代填 MBTI 或主观评分。"
         val sys = "你是狗头军师 Jev Chat 的统一咨询编排器。" + GoutouGuidance.draftRules +
             "咨询正文和可发送文本必须分开。尊重明确拒绝，不把沉默当同意，不给操控、施压或性胁迫方案。"
+        val references = digestBlock?.injections?.map {
+            CoachReference(it.sectionId, it.title, it.path, it.line, it.endLine)
+        } ?: emptyList()
         var parsed = parseCoach(chat(route, sys, user, temperature = 0.55))
         if (parsed == null) {
             parsed = parseCoach(chat(route, sys + " 上一次输出格式无效。现在只输出合法 JSON 对象。",
                 user, temperature = 0.2))
         }
-        return parsed ?: CoachResponse(
+        return parsed?.copy(references = references) ?: CoachResponse(
             consultation = "模型没有返回可用的结构化建议。你的输入已保留，可以重试；不要根据未完成的输出做决定。",
             error = "咨询输出格式不正确，请重试")
     }
@@ -139,7 +146,7 @@ class ReplyClient(
                     val value = u.optString("value").trim()
                     val field = u.optString("field").trim()
                     if (value.isBlank() || field.isBlank()) null else MemoryUpdate(
-                        scope = MemoryScope.fromWire(u.optString("scope")),
+                        scope = com.jev.probe.coach.MemoryGate.scopeFromWire(u.optString("scope")) ?: return@mapNotNull null,
                         subjectId = u.optString("subject_id").trim(),
                         field = field,
                         value = value,

@@ -1,0 +1,27 @@
+{
+  "chatlab": {
+    "version": "0.0.2",
+    "exportedAt": 1795942800
+  },
+  "meta": {
+    "name": "QA 多人比较群",
+    "platform": "chatlab-qa",
+    "type": "group",
+    "groupId": "qa-group-other",
+    "ownerId": "user-self"
+  },
+  "members": [
+    {"platformId": "user-self", "accountName": "我"},
+    {"platformId": "person-other", "accountName": "其他人"}
+  ],
+  "messages": [
+    {
+      "platformMessageId": "mixed-001",
+      "sender": "person-other",
+      "accountName": "其他人",
+      "timestamp": 1795856400,
+      "type": 0,
+      "content": "这是另一个群聊的消息，不能被合并。"
+    }
+  ]
+}

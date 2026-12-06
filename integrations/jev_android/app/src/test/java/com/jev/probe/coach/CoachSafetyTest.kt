@@ -42,4 +42,14 @@ class CoachSafetyTest {
     @Test fun ordinaryConflictIsNotASafetyEscalation() {
         assertFalse(CoachSafety.safetySignal(snap(Msg("other", "我现在很生气，先别说话"))))
     }
+    @Test fun immediateDangerRequiresCurrentAffirmativeContext() {
+        assertTrue(CoachSafety.immediateDanger("我现在想自杀", null))
+        assertTrue(CoachSafety.immediateDanger("对方现在拿刀威胁我", null))
+        assertFalse(CoachSafety.immediateDanger("我不想自杀", null))
+        assertFalse(CoachSafety.immediateDanger("去年曾经想自杀，现在已经安全", null))
+        assertFalse(CoachSafety.immediateDanger("电影里有人想自杀", null))
+        assertFalse(CoachSafety.immediateDanger("如果有人拿刀怎么办", null))
+        assertTrue(CoachSafety.immediateDanger("去年想死，但现在又想死", null))
+    }
+
 }

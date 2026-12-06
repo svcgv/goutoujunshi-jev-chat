@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application
+        android:allowBackup="false"
+        android:label="QA Clipboard"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        <receiver
+            android:name=".ClipboardReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.jev.qa.clipboard.SET" />
+            </intent-filter>
+        </receiver>
+        <activity
+            android:name=".ClipboardActivity"
+            android:exported="true" />
+    </application>
+</manifest>

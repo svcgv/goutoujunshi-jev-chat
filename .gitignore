@@ -16,6 +16,9 @@ integrations/jev_android/.gradle/
 integrations/jev_android/local.properties
 integrations/jev_android/app/build/
 integrations/jev_android/app/*.apk
+integrations/jev_android/qa/**/build/
+integrations/jev_android/qa/**/.gradle/
+integrations/jev_android/qa/evidence/
 dist/
 
 # The raw research workspace is intentionally not part of the distributable skill.

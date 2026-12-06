@@ -9,6 +9,7 @@ import com.jev.probe.core.Prefs
 import com.jev.probe.core.ModelProtocol
 import com.jev.probe.core.kb.ChatContext
 import com.jev.probe.core.kb.KbStore
+import com.jev.probe.core.kb.LogEntry
 import com.jev.probe.core.WorkScope
 import com.jev.probe.core.WorkToken
 import com.jev.probe.jev.JevClient
@@ -30,11 +31,7 @@ class CoachOrchestrator(
     fun prepare(request: CoachRequest): CoachRequest {
         val contactId = request.contactId
         val contact = contactId?.let { kb.contact(it) }
-        val history = if (contact != null && prefs.contextEnabled) {
-            val binding = kb.bindings().firstOrNull { it.contactId == contact.id }
-            if (binding?.remember == true) kb.recentLog(contact.id, prefs.contextHistoryCount)
-            else emptyList()
-        } else emptyList()
+        val history = historyFor(contactId)
         val ctx = ChatContext(contact, history, emptyList())
         val background = listOf(request.background, contact?.let { ctx.background(request.relationship) }.orEmpty())
             .filter { it.isNotBlank() }.joinToString("\n")
@@ -88,6 +85,7 @@ class CoachOrchestrator(
 
     fun submit(request: CoachRequest, token: WorkToken = WorkToken()): CoachResponse {
         token.checkActive()
+        if (CoachSafety.immediateDanger(listOf(request.userGoal, request.background).joinToString("\n"), request.snapshot)) return CoachSafety.immediateResponse()
         val prepared = prepare(request)
         val decision = WorkScope.run(token) { decide(prepared) }
         if (decision.strategy == "未配置") {
@@ -149,17 +147,27 @@ class CoachOrchestrator(
         return response.copy(candidates = candidates)
     }
 
+    /**
+     * Persists only what the unified memory gate accepts. Model rows are first
+     * canonicalized against the numbers this turn actually sent ([CoachMemoryPolicy]);
+     * the gate then re-checks every row, so nothing unverified reaches storage.
+     * This turn's knowledge section ids are stored with the transcript so the
+     * coach UI can restore references without re-searching.
+     */
     private fun persist(request: CoachRequest, response: CoachResponse): CoachResponse {
         if (response.error != null) return response
-        val updates = response.memoryUpdates.map { row ->
-            when (row.scope) {
-                MemoryScope.USER -> row.copy(subjectId = "user")
-                else -> row.copy(subjectId = request.contactId ?: row.subjectId)
-            }
-        }.filter { it.subjectId.isNotBlank() }
         var notice: String? = null
+        val updates = when {
+            request.evidenceCitations.isEmpty() -> emptyList()
+            else -> response.memoryUpdates.mapNotNull {
+                CoachMemoryPolicy.prepareRow(it, request.evidenceSessionId, request.contactId,
+                    request.evidenceCitations)
+            }
+        }
         if (updates.isNotEmpty()) {
-            val result = memory.apply(updates)
+            val refs = CoachMemoryPolicy.verifiedRefs(request.evidenceSessionId,
+                request.contactId, request.evidenceCitations)
+            val result = memory.apply(updates, MemoryOrigin.MODEL, refs)
             val labels = updates.take(4).joinToString("、") { "${it.scope.name.lowercase()}.${it.field}" }
             notice = if (result.saved > 0)
                 "记忆已更新：$labels" + (if (updates.size > 4) " 等 ${updates.size} 项" else "") + "；可撤销"
@@ -170,7 +178,8 @@ class CoachOrchestrator(
             val sessionId = request.contactId?.let { "contact:$it" } ?: "general"
             val saved = transcripts.saveTurn(sessionId, request.contactId,
                 request.snapshot?.title ?: request.userGoal.take(40).ifBlank { "军师咨询" },
-                StoredTurn(request.userGoal, response.consultation, request.task, System.currentTimeMillis()))
+                StoredTurn(request.userGoal, response.consultation, request.task, System.currentTimeMillis(),
+                    response.references.map { it.sectionId }))
             if (!saved) notice = listOfNotNull(notice, "咨询原文未保存").joinToString("；")
         }
         return response.copy(memoryNotice = notice)
@@ -184,10 +193,23 @@ class CoachOrchestrator(
         return response.copy(memoryUpdates = response.memoryUpdates.filter { it.scope == MemoryScope.USER })
     }
 
+    /**
+     * One history read for every route (coach, judge, rerank). History reaches a
+     * model only when context reading is enabled AND this conversation is
+     * explicitly remembered for the contact ([KbStore] binding.remember); a
+     * conversation whose remember switch is off is never recalled.
+     */
+    private fun historyFor(contactId: String?): List<LogEntry> {
+        val contact = contactId?.let { kb.contact(it) } ?: return emptyList()
+        if (!prefs.contextEnabled) return emptyList()
+        val remembered = kb.bindings().any { it.contactId == contact.id && it.remember }
+        if (!remembered) return emptyList()
+        return kb.recentLog(contact.id, prefs.contextHistoryCount)
+    }
+
     private fun contextFor(request: CoachRequest): ChatContext? {
         val contact = request.contactId?.let { kb.contact(it) } ?: return null
-        val history = if (prefs.contextEnabled) kb.recentLog(contact.id, prefs.contextHistoryCount) else emptyList()
-        return ChatContext(contact, history, emptyList())
+        return ChatContext(contact, historyFor(request.contactId), emptyList())
     }
 
 }

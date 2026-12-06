@@ -7,8 +7,10 @@ import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.provider.Settings
+import android.os.SystemClock
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -16,8 +18,6 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.CheckBox
-import android.widget.Spinner
-import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -25,6 +25,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.widget.doAfterTextChanged
 import com.jev.probe.core.kb.Contact
 import com.jev.probe.core.Analysis
 import com.jev.probe.core.ChatSnapshot
@@ -34,13 +35,129 @@ import com.jev.probe.core.Prefs
 import com.jev.probe.core.RankedReply
 import com.jev.probe.core.Msg
 import com.jev.probe.core.MessageEditing
+import com.jev.probe.core.SpeakerReview
 import com.jev.probe.capture.BackfillResult
 import com.jev.probe.capture.BackfillState
 import com.jev.probe.capture.MessageCompleteness
+import com.jev.probe.coach.CoachResponse
+import com.jev.probe.coach.CoachTask
 import com.jev.probe.SettingsActivity
 import com.jev.probe.KlineActivity
 import kotlin.math.abs
 import kotlin.math.roundToInt
+
+/**
+ * One explicit open/end turn owns its result rendering. Cancellation is sticky:
+ * neither a late success nor a late failure may repaint the cancelled turn.
+ */
+internal data class OverlayCoachRunState(
+    val runId: Any? = null,
+    val cancelled: Boolean = false
+) {
+    fun begin(id: Any): OverlayCoachRunState =
+        OverlayCoachRunState(runId = id, cancelled = false)
+
+    fun cancel(): OverlayCoachRunState =
+        OverlayCoachRunState(runId = runId, cancelled = true)
+
+    /** A result is displayable only for this exact still-active run. */
+    fun accepts(id: Any?, active: Boolean): Boolean =
+        id != null && runId === id && !cancelled && active
+}
+
+data class OverlayCoachTurn(
+    val goal: String,
+    val includeReviewedChat: Boolean,
+    val includeStoredContext: Boolean
+)
+
+internal enum class BindingSelectionKind { NEW, EXISTING }
+
+internal data class BindingPickerOption(
+    val id: String,
+    val name: String
+) {
+    /** IDs stay visible because two contacts may deliberately share a name. */
+    val label: String get() = "$name · ID $id"
+}
+
+internal data class BindingPickerState(
+    val options: List<BindingPickerOption> = emptyList(),
+    val selectedId: String? = null,
+    val expanded: Boolean = false
+) {
+    val selectedOption: BindingPickerOption?
+        get() = options.firstOrNull { it.id == selectedId }
+
+    val selectionKind: BindingSelectionKind
+        get() = if (selectedOption == null) BindingSelectionKind.NEW
+        else BindingSelectionKind.EXISTING
+
+    fun toggleExpanded(): BindingPickerState = copy(expanded = !expanded)
+
+    fun select(id: String): BindingPickerState = copy(
+        selectedId = options.firstOrNull { it.id == id }?.id,
+        expanded = false
+    )
+
+    fun selectNew(): BindingPickerState = copy(selectedId = null, expanded = false)
+
+    /** A configuration change may rebuild views, but it may not change identity. */
+    fun afterConfigurationChange(): BindingPickerState = copy(expanded = false)
+
+    companion object {
+        fun create(contacts: List<Contact>, selectedId: String?): BindingPickerState {
+            val options = contacts.map { contact ->
+                BindingPickerOption(
+                    id = contact.id,
+                    name = contact.name.trim().ifBlank { "未命名对象" }
+                )
+            }
+            return BindingPickerState(
+                options = options,
+                selectedId = options.firstOrNull { it.id == selectedId }?.id
+            )
+        }
+    }
+}
+
+internal data class BindingDraft(
+    val sessionTitle: String,
+    val picker: BindingPickerState,
+    val typedName: String,
+    val identityConfirmed: Boolean
+) {
+    fun validationError(): String? = when {
+        !identityConfirmed -> "请勾选确认这是同一对象的一对一会话"
+        picker.selectedOption == null && typedName.isBlank() -> "请填写对象称呼"
+        else -> null
+    }
+
+    fun savedContactId(): String? = picker.selectedOption?.id
+
+    fun savedName(): String = typedName.trim().ifBlank {
+        picker.selectedOption?.name.orEmpty()
+    }.ifBlank { sessionTitle.trim() }
+}
+
+/**
+ * A user-initiated hide lasts for the current foreground chat. Background
+ * content events may not recreate the bubble, while leaving the chat clears the
+ * latch so another conversation can still expose the assistant.
+ */
+internal data class OverlaySessionVisibility(
+    val userHidden: Boolean = false
+) {
+    val allowsNewWindows: Boolean get() = !userHidden
+
+    fun hideForSession(): OverlaySessionVisibility = copy(userHidden = true)
+
+    fun foregroundAllowedChanged(
+        wasAllowed: Boolean,
+        allowed: Boolean
+    ): OverlaySessionVisibility =
+        if (wasAllowed && !allowed) OverlaySessionVisibility() else this
+}
 
 /**
  * Floating overlay: a small draggable bubble that expands into a translucent
@@ -72,15 +189,26 @@ class OverlayController(private val ctx: Context) {
     private var lastTitle: String? = null
     /** Scrolling content host, so a page can scroll to a specific row. */
     private var contentScroll: ScrollView? = null
-    private var expanded = false
+    private var windowState = OverlayWindowState()
+    private var sessionVisibility = OverlaySessionVisibility()
+    private val expanded: Boolean get() = windowState.expanded
+    private val panelPolicy = OverlayPanelPolicy()
+    private val panelPlacement = Runnable {
+        if (!expanded) return@Runnable
+        val bubbleParams = lp ?: return@Runnable
+        val params = panelLp ?: return@Runnable
+        placePanel(bubbleParams, params)
+    }
+    private var foregroundAllowed = false
 
     var onManualAnalyze: (() -> Unit)? = null
     var onDetails: (() -> Unit)? = null
     var onExplain: ((String) -> Unit)? = null
     var onRewrite: (() -> Unit)? = null
-    /** Quick paths to the standalone coach. */
-    var onOpenChat: (() -> Unit)? = null
-    var onEndChat: ((String) -> Unit)? = null
+    /** OPEN/END stay in this panel; REPLY keeps its direct reviewed-capture flow. */
+    var onOverlayCoach: ((CoachTask, OverlayCoachTurn) -> Unit)? = null
+    var onOverlayCoachCancel: (() -> Unit)? = null
+    /** The full-screen continuous-consultation entry is intentionally separate. */
     var onConsult: (() -> Unit)? = null
 
     /** Bubble menu → file the open conversation as a knowledge-base contact. */
@@ -112,17 +240,28 @@ class OverlayController(private val ctx: Context) {
     private var noteText: String? = null
     private var evidenceSnapshot: ChatSnapshot? = null
 
-    /** Whether the overlay window is currently on screen. */
-    fun isShowing(): Boolean = root != null
+    /**
+     * Whether the bubble is actually on screen. root != null is not enough: the
+     * window object survives a foreign app, while the user needs a visible
+     * surface before the service may treat the chat as restored.
+     */
+    fun isShowing(): Boolean = root != null && OverlayVisibility.bubbleVisible(
+        hiddenForShot = windowState.hiddenForShot,
+        foregroundAllowed = foregroundAllowed
+    )
 
     private var lastJudgment: Analysis? = null
     private var lastFill: ((String) -> Unit)? = null
+    private var lastCoachReviewedChat = true
+    private var lastCoachStoredContext = true
 
     /** Set when [showReplies] was handed a draftAndRank failure, so the panel
      *  can say so instead of silently showing "（未生成候选回复）". */
     private var replyError: String? = null
     private var reviewCancel: (() -> Unit)? = null
     var onHidden: (() -> Unit)? = null
+    /** Explicit X/fold owns cancellation of any in-flight panel-owned work. */
+    var onPanelClosed: (() -> Unit)? = null
 
     private fun dp(v: Int) = TypedValue.applyDimension(
         TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), ctx.resources.displayMetrics).roundToInt()
@@ -147,6 +286,7 @@ class OverlayController(private val ctx: Context) {
     // ---------------------------------------------------------------- window
 
     private fun ensureRoot() {
+        if (!sessionVisibility.allowsNewWindows) return
         if (root != null) return
         if (!canOverlay()) { android.util.Log.w("JEVASSIST", "overlay: canDrawOverlays=false"); return }
         // Exact 52dp window: dragging it moves a view with no children to lay out.
@@ -155,7 +295,7 @@ class OverlayController(private val ctx: Context) {
             size,
             size,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            OverlayWindowFlags.BASE_PANEL_FLAGS,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
@@ -175,18 +315,19 @@ class OverlayController(private val ctx: Context) {
 
     /** The panel lives in its own window so expanding never resizes the bubble. */
     private fun ensurePanel() {
+        if (!sessionVisibility.allowsNewWindows) return
         if (panelRoot != null) return
         if (!canOverlay()) return
         val params = WindowManager.LayoutParams(
             dp(PANEL_WIDTH_DP),
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            OverlayWindowFlags.BASE_PANEL_FLAGS,
             PixelFormat.TRANSLUCENT
         ).apply { gravity = Gravity.TOP or Gravity.START }
         panelLp = params
         val p = buildPanel()
-        val r = FrameLayout(ctx)
+        val r = PanelFrameLayout(ctx) { handlePanelBack() }
         r.addView(p)
         // The window is created up-front (so content can be built into it) but
         // stays invisible until the user taps the bubble. Switching chats must
@@ -256,8 +397,8 @@ class OverlayController(private val ctx: Context) {
             setTypeface(typeface, Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
-        header.addView(iconBtn("⚙") { openSettings() })
-        header.addView(iconBtn("✕") { toggle() })
+        header.addView(iconBtn("⚙", "打开设置") { openSettings() })
+        header.addView(iconBtn("✕", "关闭悬浮窗") { collapsePanel() })
         p.addView(header)
 
         val scroll = ScrollView(ctx).apply {
@@ -276,10 +417,24 @@ class OverlayController(private val ctx: Context) {
         return p
     }
 
-    private fun iconBtn(glyph: String, onClick: () -> Unit) = TextView(ctx).apply {
-        text = glyph; setTextColor(Color.parseColor("#6B7280")); textSize = 16f
-        setPadding(dp(10), dp(2), dp(6), dp(2))
+    private fun iconBtn(glyph: String, description: String, onClick: () -> Unit) = TextView(ctx).apply {
+        text = glyph
+        contentDescription = description
+        setTextColor(Color.parseColor("#4B5563"))
+        textSize = 18f
+        gravity = Gravity.CENTER
+        minWidth = dp(44)
+        minHeight = dp(44)
+        setPadding(dp(8), dp(4), dp(8), dp(4))
+        isClickable = true
         setOnClickListener { onClick() }
+    }
+
+    /** BACK first follows an in-panel back control, otherwise folds the panel. */
+    private fun handlePanelBack() {
+        val back = backButton
+        if (back?.visibility == View.VISIBLE && back.performClick()) return
+        collapsePanel()
     }
 
     // --------------------------------------------------------------- gestures
@@ -320,7 +475,7 @@ class OverlayController(private val ctx: Context) {
                 MotionEvent.ACTION_UP -> {
                     v.removeCallbacks(longPress)
                     if (moved) saveBubblePosition(params)
-                    else if (!longFired && onBubbleTap?.invoke() != true) toggle()
+                    else if (!longFired && onBubbleTap?.invoke() != true) toggleFromUser()
                     true
                 }
                 MotionEvent.ACTION_CANCEL -> {
@@ -339,7 +494,7 @@ class OverlayController(private val ctx: Context) {
 
     fun reposition() {
         val params = lp ?: return
-        if (expanded) toggle()
+        if (expanded) collapsePanel()
         val pos = BubblePosition.clamp(prefs.bubbleX, prefs.bubbleY, screenW, screenH, dp(BUBBLE_DP), dp(8))
         params.x = pos.first; params.y = pos.second
         saveBubblePosition(params)
@@ -361,8 +516,8 @@ class OverlayController(private val ctx: Context) {
                 "查看对象历史" to { onShowHistory?.invoke() },
                 "设置标题识别区域" to { onCalibrateTitleRegion?.invoke() },
                 "打开设置" to { openSettings() },
-                "隐藏助手（本次）" to { hide() }))))
-        if (!expanded) toggle()
+                "隐藏助手（本次）" to { hideForSession() }))))
+        if (!expanded) toggleFromUser()
     }
 
     private fun openSettings() {
@@ -370,11 +525,40 @@ class OverlayController(private val ctx: Context) {
             ctx.startActivity(Intent(ctx, SettingsActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         }
-        if (expanded) toggle()
+        if (expanded) collapsePanel()
     }
 
-    private fun toggle() {
-        if (expanded) collapsePanel() else expandPanel()
+    /** A tap on the bubble is the one action that may reverse a prior close. */
+    private fun toggleFromUser() {
+        val tap = windowState.acceptBubbleTap(
+            nowMillis = SystemClock.uptimeMillis(),
+            debounceMillis = BUBBLE_TAP_DEBOUNCE_MS
+        )
+        windowState = tap.state
+        if (tap.ignored) return
+        if (tap.close) {
+            collapsePanel()
+        } else {
+            panelPolicy.onPanelOpened()
+            expandPanel()
+        }
+    }
+
+    /**
+     * Refresh a hidden panel without reopening it after the user closed it.
+     * All asynchronous analysis, OCR and backfill results come through here.
+     */
+    /**
+     * Results started by an explicit panel action may display their own page.
+     * Passive chat/content refreshes must call [revealIfOpened] instead.
+     */
+    private fun revealIfAllowed() {
+        if (foregroundAllowed && !expanded && panelPolicy.backgroundMayOpen()) expandPanel()
+    }
+
+    /** Update an already-open panel; never turn a collapsed panel into a popup. */
+    private fun revealIfOpened() {
+        if (foregroundAllowed && expanded) applyOverlayVisibility()
     }
 
     /**
@@ -382,17 +566,26 @@ class OverlayController(private val ctx: Context) {
      * expanding must never drag the user's bubble somewhere else.
      */
     private fun expandPanel() {
+        if (!foregroundAllowed) return
         val bubbleParams = lp ?: return
         ensurePanel()
         val params = panelLp ?: return
+        windowState = windowState.expanded(true)
+        applyPanelWindowFlags()
+        applyOverlayVisibility()
         placePanel(bubbleParams, params)
-        expanded = true
-        panel?.visibility = View.VISIBLE
-        panelRoot?.visibility = if (OverlayVisibility.panelVisible(true, false)) View.VISIBLE else View.GONE
+        panelPolicy.onPanelOpened()
         bubble?.alpha = 1f
+        panelRoot?.post { if (expanded) panelRoot?.requestFocus() }
         // The first placement uses the estimated height; once the panel has
         // measured itself, re-place it so a short panel still fits fully.
-        panelRoot?.post { if (expanded) placePanel(bubbleParams, params) }
+        schedulePanelPlacement()
+    }
+
+    private fun schedulePanelPlacement() {
+        val root = panelRoot ?: return
+        root.removeCallbacks(panelPlacement)
+        root.post(panelPlacement)
     }
 
     private fun placePanel(bubbleParams: WindowManager.LayoutParams,
@@ -405,12 +598,70 @@ class OverlayController(private val ctx: Context) {
         panelRoot?.let { runCatching { wm.updateViewLayout(it, params) } }
     }
 
-    /** Focusable while a text field is showing, so the keyboard can open. */
+    /**
+     * The panel keeps window focus while open so BACK reaches its root. The
+     * NOT_TOUCH_MODAL window flag still lets touches outside the panel reach the
+     * chat. This separate flag only tracks whether an editor requested the IME.
+     */
     private fun setPanelFocusable(focusable: Boolean) {
+        windowState = windowState.focusable(focusable)
+        applyPanelWindowFlags()
+        if (focusable) {
+            panelRoot?.post { if (expanded) panelRoot?.requestFocus() }
+        } else {
+            panelRoot?.findFocus()?.clearFocus()
+            runCatching {
+                (ctx.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager)
+                    ?.hideSoftInputFromWindow(panelRoot?.windowToken, 0)
+            }
+            panelRoot?.post { if (expanded) panelRoot?.requestFocus() }
+        }
+    }
+
+    private fun applyPanelWindowFlags() {
+        val root = panelRoot ?: return
         val params = panelLp ?: return
-        params.flags = if (focusable) params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
-                       else params.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-        panelRoot?.let { runCatching { wm.updateViewLayout(it, params) } }
+        params.flags = OverlayWindowFlags.panel(
+            focusable = windowState.expanded && !windowState.hiddenForShot,
+            touchPassthrough = windowState.touchPassthrough
+        )
+        runCatching { wm.updateViewLayout(root, params) }
+    }
+
+    private fun applyOverlayVisibility() {
+        val bubbleVisible = OverlayVisibility.bubbleVisible(
+            hiddenForShot = windowState.hiddenForShot,
+            foregroundAllowed = foregroundAllowed
+        )
+        val panelVisible = OverlayVisibility.panelVisible(
+            expanded = windowState.expanded,
+            hiddenForShot = windowState.hiddenForShot,
+            foregroundAllowed = foregroundAllowed
+        )
+        root?.visibility = if (bubbleVisible) View.VISIBLE else View.INVISIBLE
+        // The panel root only creates the window. Its child carries the measured
+        // content height, so it must be shown as well or WRAP_CONTENT resolves to 0.
+        panel?.visibility = if (panelVisible) View.VISIBLE else View.GONE
+        panelRoot?.visibility = when {
+            panelVisible -> View.VISIBLE
+            windowState.hiddenForShot -> View.INVISIBLE
+            else -> View.GONE
+        }
+    }
+
+    /**
+     * The service tracks the stable chat app. Only WeChat and QQ may expose any
+     * overlay surface. A transient IME/system window never calls this with false.
+     */
+    fun setForegroundAllowed(allowed: Boolean) {
+        val wasAllowed = foregroundAllowed
+        sessionVisibility = sessionVisibility.foregroundAllowedChanged(wasAllowed, allowed)
+        if (foregroundAllowed == allowed) return
+        // Leaving a chat removes any panel state; returning may restore only the
+        // bubble, never the old menu/content that was visible before the switch.
+        if (!allowed) collapsePanel()
+        foregroundAllowed = allowed
+        applyOverlayVisibility()
     }
 
     /**
@@ -422,17 +673,62 @@ class OverlayController(private val ctx: Context) {
      * the chat was unbound. Hiding a panel is not a decision; explicit cancel
      * buttons and conversation switches own that.
      */
+    /** Explicit cancellation owns dismissal; a later callback cannot reopen it. */
+    private fun cancelAndClose(onCancel: () -> Unit) {
+        finishReview()
+        releaseFocus()
+        collapsePanel()
+        onCancel()
+    }
+
     private fun collapsePanel() {
+        panelPolicy.onPanelClosed()
+        windowState = windowState.collapse()
         setPanelFocusable(false)
-        panel?.visibility = View.GONE
-        panelRoot?.visibility = View.GONE
-        expanded = false
+        applyOverlayVisibility()
+        onPanelClosed?.invoke()
     }
 
     // ------------------------------------------------------------ public API
 
+    /** Force the quick-action menu after leaving a panel-owned coach page. */
+    fun showCoachMenu(title: String?, resetContext: Boolean = true) {
+        if (resetContext) resetForNewConversation()
+        lastTitle = title?.takeIf { it.isNotBlank() }
+        ensureRoot(); ensurePanel(); bubble?.alpha = 0.55f
+        setContent(listOf(
+            hint(title?.let { "当前窗口：$it" } ?: "请进入聊天窗口"), hint(bindingSummary),
+            bigButton("分析当前对话") { onManualAnalyze?.invoke() },
+            actionGroup(listOf(
+                "帮我回复" to { onManualAnalyze?.invoke() },
+                "发起聊天" to { showCoachPrompt(CoachTask.OPEN) },
+                "暂时离开会话" to { showCoachPrompt(CoachTask.END) },
+                "问军师（连续咨询）" to { onConsult?.invoke() },
+                "绑定对象 / 记忆设置" to { onSaveContact?.invoke() },
+                "自动补录会话历史" to { onBackfill?.invoke() },
+                "导入聊天截图" to { onImportScreenshot?.invoke() },
+                "查看对象历史" to { onShowHistory?.invoke() },
+                "设置标题识别区域" to { onCalibrateTitleRegion?.invoke() }))))
+        revealIfAllowed()
+    }
+
+    /**
+     * Restore the floating bubble after leaving and re-entering WeChat/QQ.
+     * Unlike [showIdle], never opens or re-renders the panel: only an explicit
+     * bubble/menu tap may do that. Content is refreshed on the next open.
+     */
+    fun showBubbleOnly() {
+        ensureRoot(); ensurePanel(); bubble?.alpha = 0.55f
+        // Returning to chat must not restore a panel left expanded by an older
+        // conversation or an earlier menu. Only an explicit tap may open it.
+        panelPolicy.onPanelClosed()
+        windowState = windowState.collapse()
+        setPanelFocusable(false)
+        applyOverlayVisibility()
+    }
+
     fun showIdle(title: String?) {
-        if (!title.isNullOrBlank()) lastTitle = title
+        lastTitle = title?.takeIf { it.isNotBlank() }
         ensureRoot(); ensurePanel(); bubble?.alpha = 0.55f
         // Either there is genuinely nothing to show yet, or the panel is empty
         // for some other reason (root got rebuilt after hide(), leaving
@@ -445,8 +741,8 @@ class OverlayController(private val ctx: Context) {
                 bigButton("分析当前对话") { onManualAnalyze?.invoke() },
                 actionGroup(listOf(
                     "帮我回复" to { onManualAnalyze?.invoke() },
-                    "发起聊天" to { onOpenChat?.invoke() },
-                    "暂时离开会话" to { onEndChat?.invoke("temporary_leave") },
+                    "发起聊天" to { showCoachPrompt(CoachTask.OPEN) },
+                    "暂时离开会话" to { showCoachPrompt(CoachTask.END) },
                     "问军师（连续咨询）" to { onConsult?.invoke() },
                     "绑定对象 / 记忆设置" to { onSaveContact?.invoke() },
                     "自动补录会话历史" to { onBackfill?.invoke() },
@@ -454,6 +750,232 @@ class OverlayController(private val ctx: Context) {
                     "查看对象历史" to { onShowHistory?.invoke() },
                     "设置标题识别区域" to { onCalibrateTitleRegion?.invoke() }))))
         }
+        revealIfOpened()
+    }
+
+    /**
+     * OPEN and END prompt and render in this panel. REPLY starts the original
+     * capture/review flow directly, while CONSULT keeps its standalone entry.
+     */
+    internal fun showCoachPrompt(
+        task: CoachTask,
+        initialGoal: String? = null,
+        includeReviewedChat: Boolean? = null,
+        includeStoredContext: Boolean? = null
+    ) {
+        if (!overlayCoachTask(task)) return
+        ensureRoot(); ensurePanel(); bubble?.alpha = 1f
+        val cancel: () -> Unit = {
+            onOverlayCoachCancel?.invoke()
+            showCoachMenu(lastTitle, resetContext = false)
+        }
+        reviewCancel = cancel
+        val goal = EditText(ctx).apply {
+            setText(initialGoal?.takeIf { it.isNotBlank() } ?: defaultOverlayCoachGoal(task))
+            setTextColor(Color.parseColor("#24382d"))
+            textSize = 14f
+            minLines = 3
+            maxLines = 7
+            gravity = Gravity.TOP
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            background = card(10, Color.WHITE, stroke = true)
+        }
+        val reviewedMessages = evidenceSnapshot?.messages?.size ?: 0
+        val sourceHint = if (reviewedMessages > 0) {
+            "当前会话有 $reviewedMessages 条已经人工核对的消息，可以选择是否带入本轮。"
+        } else {
+            "当前没有已核对的会话原文；仍可按目标生成，或使用已绑定对象的已保存历史。"
+        }
+        val reviewedChat = CheckBox(ctx).apply {
+            text = "带入当前已核对聊天（$reviewedMessages 条）"
+            setTextColor(Color.parseColor("#24382d"))
+            isChecked = reviewedMessages > 0 && (includeReviewedChat ?: true)
+            visibility = if (reviewedMessages > 0) View.VISIBLE else View.GONE
+        }
+        val storedContext = CheckBox(ctx).apply {
+            text = "使用已绑定对象与本机已核对历史（若已绑定）"
+            setTextColor(Color.parseColor("#24382d"))
+            isChecked = includeStoredContext ?: true
+        }
+        setContent(listOf(
+            line(overlayCoachLabel(task), "#24382d", 17f, true),
+            hint(lastTitle?.let { "当前会话：$it" } ?: "当前会话身份待确认"),
+            hint(bindingSummary),
+            hint(sourceHint),
+            hint("确认要发送给模型的目标。原文、关系称呼和是否发送仍由你决定。"),
+            goal,
+            line("上下文选择", "#2B5245", 13f, true),
+            reviewedChat,
+            storedContext,
+            bigButton("开始生成") {
+                val request = goal.text.toString().trim()
+                if (request.isBlank()) {
+                    toast("请先写下这一轮想完成什么")
+                } else {
+                    val submit = onOverlayCoach
+                    if (submit == null) {
+                        toast("悬浮助手尚未连接，请重试")
+                    } else {
+                        val selectedReviewed = reviewedChat.isChecked && reviewedMessages > 0
+                        val selectedStored = storedContext.isChecked
+                        lastCoachReviewedChat = selectedReviewed
+                        lastCoachStoredContext = selectedStored
+                        releaseFocus()
+                        showCoachLoading(task)
+                        submit(task, OverlayCoachTurn(
+                            goal = request,
+                            includeReviewedChat = selectedReviewed,
+                            includeStoredContext = selectedStored
+                        ))
+                    }
+                }
+            },
+            actionGroup(listOf("取消本轮" to { cancelAndClose(cancel) }))))
+        showBackControl { cancelAndClose(cancel) }
+        revealIfAllowed()
+        panelRoot?.post {
+            schedulePanelPlacement()
+            if (expanded) {
+                setPanelFocusable(true)
+                goal.requestFocus()
+                goal.postDelayed({
+                    runCatching {
+                        (ctx.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager)
+                            ?.showSoftInput(goal, InputMethodManager.SHOW_IMPLICIT)
+                    }
+                }, 80)
+            }
+        }
+    }
+
+    internal fun showCoachLoading(task: CoachTask) {
+        if (!overlayCoachTask(task)) return
+        ensureRoot(); ensurePanel(); bubble?.alpha = 1f
+        val cancel: () -> Unit = {
+            // Invalidate the service run first, then replace loading content with
+            // an explicit cancelled state. A late response can no longer paint.
+            onOverlayCoachCancel?.invoke()
+            showCoachCancelled(task)
+        }
+        reviewCancel = cancel
+        setContent(listOf(
+            line(overlayCoachLabel(task), "#24382d", 17f, true),
+            hint(lastTitle?.let { "当前会话：$it" } ?: "正在结合本轮目标和可用档案"),
+            hint("军师正在区分事实、推测、边界与下一步，并生成可复制的话术…"),
+            hint("只生成草稿，不会自动发送。"),
+            actionGroup(listOf("取消本轮" to { cancel() }))))
+        showBackControl { cancel() }
+        revealIfAllowed()
+        panelRoot?.post { schedulePanelPlacement(); if (expanded) setPanelFocusable(false) }
+    }
+
+    /** Explicit notice replaces the loading screen; it never auto-opens a menu. */
+    private fun showCoachCancelled(task: CoachTask) {
+        reviewCancel = null
+        setContent(listOf(
+            line(overlayCoachLabel(task), "#24382d", 17f, true),
+            line("本轮已取消", "#2B5245", 16f, true),
+            hint("不会显示迟到的生成结果。需要时可重新开始。"),
+            bigButton("返回菜单") { showCoachMenu(lastTitle, resetContext = false) }))
+        revealIfOpened()
+    }
+
+    internal fun showCoachResponse(
+        task: CoachTask,
+        goal: String,
+        response: CoachResponse,
+        onFill: ((String) -> Unit)?
+    ) {
+        if (!overlayCoachTask(task)) return
+        ensureRoot(); ensurePanel(); bubble?.alpha = 1f
+        finishReview()
+        val views = ArrayList<View>()
+        views.add(line(overlayCoachLabel(task), "#24382d", 17f, true))
+        views.add(hint(lastTitle?.let { "当前会话：$it" } ?: "本轮按输入目标生成"))
+        views.add(hint(bindingSummary))
+        if (response.error != null) {
+            views.add(line("未能完成：${response.error}", "#DC2626", 14f, true))
+        }
+        response.candidates.forEachIndexed { index, candidate ->
+            views.add(coachCandidateCard(index, candidate.text, candidate.reason, candidate.tradeoff, onFill))
+        }
+        if (response.consultation.isNotBlank()) {
+            views.add(divider())
+            views.add(line("军师建议", "#2B5245", 14f, true))
+            views.add(line(response.consultation, "#374151", 13f))
+        }
+        if (response.candidates.isEmpty() && response.error == null) {
+            views.add(hint("这轮不建议硬发消息。先处理眼前事实、安全或情绪，比凑一句更重要。"))
+        }
+        val followUps = listOf(
+            "发送时机" to response.timing,
+            "积极回应后" to response.positive,
+            "含糊回应后" to response.ambiguous,
+            "不回应时" to response.noReply,
+            "拒绝或不适后" to response.rejection,
+            "候选排序" to response.rankingNotice.orEmpty(),
+            "记忆" to response.memoryNotice.orEmpty())
+            .filter { it.second.isNotBlank() }
+        if (followUps.isNotEmpty()) {
+            views.add(divider())
+            views.add(line("接下来", "#2B5245", 14f, true))
+            followUps.forEach { views.add(hint("${it.first} · ${it.second}")) }
+        }
+        views.add(hint(if (onFill == null) {
+            "当前没有可核验的聊天输入框，只能复制。"
+        } else {
+            "只复制或填入草稿；发送键始终由你操作。"
+        }))
+        val actions = mutableListOf<Pair<String, () -> Unit>>()
+        actions += "修改要求" to {
+            showCoachPrompt(task, goal, lastCoachReviewedChat, lastCoachStoredContext)
+        }
+        if (response.error != null) actions += "打开设置" to { openSettings() }
+        actions += "返回菜单" to { showCoachMenu(lastTitle, resetContext = false) }
+        views.add(actionGroup(actions))
+        setContent(views)
+        showBackControl { showCoachMenu(lastTitle, resetContext = false) }
+        revealIfAllowed()
+        panelRoot?.post { schedulePanelPlacement(); if (expanded) setPanelFocusable(false) }
+    }
+
+    internal fun showCoachFailure(task: CoachTask, goal: String, message: String) {
+        showCoachResponse(task, goal, CoachResponse("", error = message), onFill = null)
+    }
+
+    private fun coachCandidateCard(
+        index: Int,
+        text: String,
+        reason: String,
+        tradeoff: String,
+        onFill: ((String) -> Unit)?
+    ): View {
+        val primary = index == 0
+        val cardView = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            background = card(12, if (primary) Color.parseColor("#EAF4EF") else Color.parseColor("#F3F4F2"))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }
+        cardView.addView(line(if (primary) "首选话术（可复制）" else "备选 ${index + 1}",
+            "#2B5245", 12f, true))
+        cardView.addView(line(text, "#111827", 14f))
+        if (reason.isNotBlank()) cardView.addView(hint("为什么 · $reason"))
+        if (tradeoff.isNotBlank()) cardView.addView(hint("代价 · $tradeoff"))
+        val actions = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+        actions.addView(pill(if (primary) "复制首选" else "复制", false) { copy(text) })
+        if (onFill != null) {
+            actions.addView(pill("填入草稿", true) {
+                collapsePanel()
+                onFill(text)
+            })
+        }
+        cardView.addView(actions)
+        return cardView
     }
 
     fun showBinding(title: String, contacts: List<Contact>, selectedId: String?, remember: Boolean,
@@ -461,28 +983,114 @@ class OverlayController(private val ctx: Context) {
                     onClear: () -> Unit, onCancel: () -> Unit) {
         if (!title.isNullOrBlank()) lastTitle = title
         ensureRoot(); ensurePanel()
-        val picker = Spinner(ctx).apply {
-            adapter = ArrayAdapter(ctx, android.R.layout.simple_spinner_dropdown_item,
-                listOf("新建对象") + contacts.map { it.name })
-            setSelection(contacts.indexOfFirst { it.id == selectedId }.let { if (it < 0) 0 else it + 1 })
+        var pickerState = BindingPickerState.create(contacts, selectedId)
+        val pickerControl = TextView(ctx).apply {
+            setTextColor(Color.parseColor("#24382d"))
+            textSize = 14f
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(11), dp(12), dp(11))
+            background = card(10, Color.parseColor("#F3F4F2"), stroke = true)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            isClickable = true
+        }
+        val pickerRows = BindingPickerRows(ctx, contentScroll).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
         }
         val name = EditText(ctx).apply { hint = "新对象称呼／无法识别时的本轮会话称呼"; setText(title) }
         val consent = CheckBox(ctx).apply { text = "保存核对后的消息并在分析时使用历史（本机存储）"; isChecked = remember }
         val identity = CheckBox(ctx).apply { text = "确认这是同一对象的一对一会话；同名会话请先在聊天软件设唯一备注" }
+        // Changing the selected identity or its displayed name invalidates the
+        // previous confirmation. Memory consent deliberately remains unchanged.
+        name.doAfterTextChanged { if (identity.isChecked) identity.isChecked = false }
         reviewCancel = onCancel
+
+        fun pickerChoiceRow(label: String, selected: Boolean, onClick: () -> Unit): TextView =
+            TextView(ctx).apply {
+                text = (if (selected) "✓ " else "") + label
+                textSize = 13f
+                gravity = Gravity.CENTER_VERTICAL
+                setTextColor(Color.parseColor("#24382d"))
+                setPadding(dp(10), dp(10), dp(10), dp(10))
+                background = card(
+                    9,
+                    if (selected) Color.parseColor("#EAF4EF") else Color.WHITE,
+                    stroke = true
+                )
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(5) }
+                isClickable = true
+                contentDescription = if (selected) "已选择，$label" else label
+                setOnClickListener { onClick() }
+            }
+
+        fun renderPicker() {
+            val selected = pickerState.selectedOption
+            pickerControl.text = when {
+                pickerState.expanded -> "收起已有对象列表"
+                selected != null -> "选择已有对象 · ${selected.label}"
+                contacts.isEmpty() -> "选择已有对象 · 暂无已有对象，当前新建"
+                else -> "选择已有对象 · 当前新建对象"
+            }
+            pickerControl.contentDescription = pickerControl.text
+            pickerControl.setOnClickListener {
+                pickerState = pickerState.toggleExpanded()
+                renderPicker()
+            }
+
+            pickerRows.removeAllViews()
+            pickerRows.addView(pickerChoiceRow(
+                label = "新建对象",
+                selected = pickerState.selectionKind == BindingSelectionKind.NEW
+            ) {
+                pickerState = pickerState.selectNew()
+                name.setText(title)
+                renderPicker()
+            })
+            if (contacts.isEmpty()) {
+                pickerRows.addView(hint("暂无已有对象。请在下方填写称呼后新建。"))
+            } else {
+                pickerState.options.forEach { option ->
+                    pickerRows.addView(pickerChoiceRow(
+                        label = option.label,
+                        selected = option.id == pickerState.selectedId
+                    ) {
+                        pickerState = pickerState.select(option.id)
+                        name.setText(if (title.isBlank()) option.name else title)
+                        renderPicker()
+                    })
+                }
+            }
+            // Rows participate in the panel's existing outer ScrollView. A
+            // nested scroller loses vertical drag ownership to that parent and
+            // makes later contacts unreachable with long contact books.
+            pickerRows.visibility = if (pickerState.expanded) View.VISIBLE else View.GONE
+        }
 
         /** The binding page itself, so the sub-pages below have somewhere to return to. */
         fun renderBinding() {
-            setContent(listOf(line("绑定：$title", "#24382d", 16f, true), picker, name, consent, identity,
+            renderPicker()
+            setContent(listOf(line("绑定：$title", "#24382d", 16f, true),
+                pickerControl, pickerRows, name, consent, identity,
                 hint("仅采集已核对的可见消息；不读取完整微信记录。跨应用只有手动选同一对象才共享档案。"),
                 bigButton("确认绑定") {
-                    if (!identity.isChecked || (picker.selectedItemPosition == 0 && name.text.isBlank())) {
-                        toast("请填写称呼并确认会话身份")
-                    } else {
-                        finishReview(); releaseFocus()
-                        val selected = contacts.getOrNull(picker.selectedItemPosition - 1)
-                        onSave(selected?.id, name.text.toString().trim().ifBlank { selected?.name.orEmpty() }, consent.isChecked)
+                    val draft = BindingDraft(
+                        sessionTitle = title,
+                        picker = pickerState,
+                        typedName = name.text.toString(),
+                        identityConfirmed = identity.isChecked
+                    )
+                    val error = draft.validationError()
+                    if (error != null) {
+                        toast(error)
+                        return@bigButton
                     }
+                    finishReview(); releaseFocus()
+                    onSave(draft.savedContactId(), draft.savedName(), consent.isChecked)
                 },
                 actionGroup(listOf(
                     "解除当前绑定" to { finishReview(); releaseFocus(); onUnbind() },
@@ -493,12 +1101,15 @@ class OverlayController(private val ctx: Context) {
                         // Back from the confirmation returns to the binding page.
                         showBackControl { renderBinding() }
                     },
-                    "取消" to { finishReview(); releaseFocus(); onCancel() }))))
-            showBackControl { finishReview(); releaseFocus(); onCancel() }
+                    "取消" to {
+                        pickerState = pickerState.afterConfigurationChange()
+                        cancelAndClose(onCancel)
+                    }))))
+            showBackControl { cancelAndClose(onCancel) }
         }
 
         renderBinding()
-        if (!expanded) toggle()
+        revealIfAllowed()
         setPanelFocusable(true)
     }
 
@@ -524,28 +1135,33 @@ class OverlayController(private val ctx: Context) {
             setPadding(dp(10), dp(10), dp(10), dp(10))
             background = card(10, Color.WHITE, stroke = true)
         }
+        val speakerConfirmed = CheckBox(ctx).apply {
+            text = "我已逐条核对并锁定：每行“我／对方”都是本轮说话人，程序不会按左右或昵称自动翻转"
+            setTextColor(Color.parseColor("#24382d"))
+        }
         val confirm = bigButton("确认原文并分析") {
             val messages = runCatching { ReviewedTranscript.parse(editor.text.toString()) }.getOrNull()
             if (messages == null) {
                 toast("每行请以“我：”或“对方：”开头，并核对内容")
+            } else if (!speakerConfirmed.isChecked) {
+                toast("请先勾选确认并锁定说话人映射")
             } else {
                 // Keep cancellation while focus is returning to the chat window.
                 releaseFocus()
-                onConfirm(snapshot.copy(messages = messages,
-                    note = (snapshot.note ?: "") + " · 原文与说话人已人工核对"))
+                onConfirm(SpeakerReview.lock(snapshot, messages, confirmedByUser = true))
             }
         }
         setContent(listOf(line("核对本轮对话", "#24382d", 16f, true),
             hint(bindingSummary),
             hint("只支持一对一聊天。请核对每行的我／对方和正文，确认后按记忆设置保存，再调用模型。"),
-            editor, confirm))
+            editor, speakerConfirmed, confirm))
         // A way out that does not depend on finding the ✕.
-        showBackControl { finishReview(); releaseFocus(); onCancel() }
-        if (!expanded) toggle()
+        showBackControl { cancelAndClose(onCancel) }
+        revealIfAllowed()
         // Re-place with the real measured height, then take focus for the editor.
         panelRoot?.post {
-            if (expanded) expandPanel()
-            setPanelFocusable(true)
+            schedulePanelPlacement()
+            if (expanded) setPanelFocusable(true)
         }
     }
 
@@ -576,10 +1192,10 @@ class OverlayController(private val ctx: Context) {
                 releaseFocus()
                 onStart(n)
             },
-            actionGroup(listOf("取消" to { finishReview(); releaseFocus(); onCancel() }))))
-        showBackControl { finishReview(); releaseFocus(); onCancel() }
-        if (!expanded) toggle()
-        panelRoot?.post { if (expanded) expandPanel(); setPanelFocusable(true) }
+            actionGroup(listOf("取消" to { cancelAndClose(onCancel) }))))
+        showBackControl { cancelAndClose(onCancel) }
+        revealIfAllowed()
+        panelRoot?.post { schedulePanelPlacement(); if (expanded) setPanelFocusable(true) }
     }
 
     /** Live progress while the run scrolls the chat. */
@@ -588,7 +1204,7 @@ class OverlayController(private val ctx: Context) {
         setContent(listOf(
             line("自动补录中…", "#24382d", 16f, true),
             hint("正在回到会话底部并向上读取；请勿手动滑动聊天窗口。点一下悬浮球可停止。")))
-        if (!expanded) toggle()
+        revealIfAllowed()
         setPanelFocusable(false)
     }
 
@@ -762,12 +1378,12 @@ class OverlayController(private val ctx: Context) {
             else hint(""),
             container,
             confirm,
-            actionGroup(listOf("放弃本轮" to { finishReview(); releaseFocus(); onCancel() }))))
-        showBackControl { finishReview(); releaseFocus(); onCancel() }
-        if (!expanded) toggle()
-        // Deliberately NOT focusable: FLAG_NOT_FOCUSABLE also makes the window
-        // non-modal for touch, so swipes outside the panel reach the chat app.
-        panelRoot?.post { if (expanded) expandPanel(); setPanelFocusable(false) }
+            actionGroup(listOf("放弃本轮" to { cancelAndClose(onCancel) }))))
+        showBackControl { cancelAndClose(onCancel) }
+        revealIfAllowed()
+        // The window can receive BACK, while FLAG_NOT_TOUCH_MODAL keeps swipes
+        // outside the review page available to the chat app underneath.
+        panelRoot?.post { schedulePanelPlacement(); if (expanded) setPanelFocusable(false) }
     }
 
     private data class ReviewItem(
@@ -829,6 +1445,8 @@ class OverlayController(private val ctx: Context) {
         bindingSummary = "未绑定对象 · 不加载历史"
         lastJudgment = null
         lastFill = null
+        lastCoachReviewedChat = true
+        lastCoachStoredContext = true
         noteText = null
         evidenceSnapshot = null
         replyError = null
@@ -887,12 +1505,20 @@ class OverlayController(private val ctx: Context) {
         return group
     }
 
-    fun showLoading() {
+    fun showLoading(onCancel: (() -> Unit)? = null) {
         ensureRoot(); ensurePanel(); bubble?.alpha = 1f
         ctxNotes = 0; ctxHistory = 0   // counts for the round that is starting
         replyError = null              // this round has not failed (yet)
-        setContent(listOf(hint("分析中…")))
-        if (!expanded) toggle()
+        val views = mutableListOf<View>(hint("分析中…"))
+        if (onCancel != null) {
+            views.add(actionGroup(listOf("取消本轮" to {
+                releaseFocus()
+                onCancel()
+            })))
+            showBackControl { releaseFocus(); onCancel() }
+        }
+        setContent(views)
+        revealIfAllowed()
     }
 
     /** How many knowledge notes / history lines went into the pending analysis. */
@@ -919,19 +1545,14 @@ class OverlayController(private val ctx: Context) {
      * window underneath; the bubble still works as the stop affordance.
      */
     fun setPanelTouchPassthrough(enabled: Boolean) {
-        val root = panelRoot ?: return
-        val lp = panelLp ?: return
-        lp.flags = if (enabled)
-            lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-        else
-            lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
-        runCatching { wm.updateViewLayout(root, lp) }
+        windowState = windowState.touchPassthrough(enabled)
+        applyPanelWindowFlags()
     }
 
     fun setHiddenForShot(hidden: Boolean) {
-        root?.visibility = if (OverlayVisibility.bubbleVisible(hidden)) View.VISIBLE else View.INVISIBLE
-        panelRoot?.visibility = if (OverlayVisibility.panelVisible(expanded, hidden))
-            View.VISIBLE else if (hidden) View.INVISIBLE else View.GONE
+        windowState = windowState.hiddenForShot(hidden)
+        applyPanelWindowFlags()
+        applyOverlayVisibility()
     }
 
     /**
@@ -950,7 +1571,8 @@ class OverlayController(private val ctx: Context) {
             actionGroup(listOf(
                 "重新识别" to { onOcrCapture?.invoke() },
                 "自动补录会话历史" to { onBackfill?.invoke() },
-                "导入聊天截图" to { onImportScreenshot?.invoke() }))))
+                "导入聊天截图" to { onImportScreenshot?.invoke() },
+                "打开设置" to { openSettings() }))))
         bubble?.alpha = 0.55f
         // Errors are reachable from any flow, so give them the same way back the
         // other sub-pages have instead of leaving ✕ as the only exit.
@@ -997,19 +1619,33 @@ class OverlayController(private val ctx: Context) {
             DetailBackAction.Kind.CALLBACK -> showBackControl { onBack?.invoke() }
             DetailBackAction.Kind.NONE -> Unit
         }
-        if (!expanded) toggle()
+        revealIfAllowed()
     }
 
     fun toast(msg: String) = Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
 
     fun hide() {
+        sessionVisibility = OverlaySessionVisibility()
+        removeOverlays()
+    }
+
+    private fun hideForSession() {
+        sessionVisibility = sessionVisibility.hideForSession()
+        removeOverlays()
+    }
+
+    private fun removeOverlays() {
         // Do not invoke the collapse callback here: it would recreate the idle overlay.
+        panelPolicy.onPanelClosed()
         reviewCancel = null
         resetForNewConversation()
         panelRoot?.let { r -> runCatching { wm.removeView(r) } }
         root?.let { r -> runCatching { wm.removeView(r) } }
         root = null; bubble = null; dangerDot = null
-        panelRoot = null; panel = null; contentBox = null; panelLp = null; expanded = false
+        lp = null
+        panelRoot = null; panel = null; contentBox = null; contentScroll = null
+        panelLp = null; backButton = null
+        windowState = OverlayWindowState()
         onHidden?.invoke()
     }
 
@@ -1115,12 +1751,12 @@ class OverlayController(private val ctx: Context) {
                 views.add(pill("更像我一点", false) { onRewrite?.invoke() })
         }
         views.add(actionGroup(listOf(
-            "发起聊天" to { onOpenChat?.invoke() },
-            "暂时离开会话" to { onEndChat?.invoke("temporary_leave") },
+            "发起聊天" to { showCoachPrompt(CoachTask.OPEN) },
+            "暂时离开会话" to { showCoachPrompt(CoachTask.END) },
             "问军师（连续咨询）" to { onConsult?.invoke() })))
 
         setContent(views)
-        if (!expanded) toggle()
+        revealIfAllowed()
     }
 
     private fun dangerBadge(lvl: Int, max: Int): View {
@@ -1164,8 +1800,12 @@ class OverlayController(private val ctx: Context) {
         })
         val btns = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
         btns.addView(pill("复制", false) { copy(text) })
-        // Fill, then collapse so the input box + keyboard are visible to review/send.
-        btns.addView(pill("填入", true) { android.util.Log.d("JEVASSIST", "overlay: fill tapped"); onFill(text); if (expanded) toggle() })
+        // Return focus to the chat before the service starts its verification pass.
+        btns.addView(pill("填入", true) {
+            android.util.Log.d("JEVASSIST", "overlay: fill tapped")
+            if (expanded) collapsePanel()
+            onFill(text)
+        })
         c.addView(btns)
         c.addView(pill("为什么这样回", false) { onExplain?.invoke(text) })
         return c
@@ -1238,6 +1878,7 @@ class OverlayController(private val ctx: Context) {
         private const val BUBBLE_DP = 52
         private const val PANEL_WIDTH_DP = 316
         private const val LONG_PRESS_MS = 500L
+        private const val BUBBLE_TAP_DEBOUNCE_MS = 280
 
         private val INTENT = mapOf(
             "confirm_you_care" to "确认你在不在乎", "vent_anger" to "在发泄情绪",
@@ -1250,5 +1891,101 @@ class OverlayController(private val ctx: Context) {
             "check_history" to "翻聊天记录", "apologize" to "先道歉", "give_commitment" to "给承诺",
             "explain" to "解释清楚", "acknowledge" to "接住情绪", "say_less" to "少说两句",
             "make_plan" to "定个安排")
+    }
+}
+
+internal fun overlayCoachTask(task: CoachTask): Boolean =
+    task == CoachTask.OPEN || task == CoachTask.END
+
+internal fun defaultOverlayCoachGoal(task: CoachTask): String = when (task) {
+    CoachTask.OPEN -> "帮我主动发起一次自然、低压力的聊天。"
+    CoachTask.END -> "帮我自然地说一句暂时离开会话，不编造具体借口，也不暗示结束关系。"
+    CoachTask.REPLY -> "帮我回复当前对话。"
+    CoachTask.CONSULT -> "帮我看清当前局面，并给我一个现在能做的小动作。"
+}
+
+private fun overlayCoachLabel(task: CoachTask): String = when (task) {
+    CoachTask.OPEN -> "发起聊天"
+    CoachTask.END -> "暂时离开会话"
+    CoachTask.REPLY -> "快速回复"
+    CoachTask.CONSULT -> "完整咨询"
+}
+
+private class PanelFrameLayout(
+    context: Context,
+    private val onBack: () -> Unit
+) : FrameLayout(context) {
+    init {
+        isFocusable = true
+        isFocusableInTouchMode = true
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+            if (event.action == KeyEvent.ACTION_UP) onBack()
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+}
+
+/**
+ * Clickable contact rows otherwise win the touch target before the panel
+ * ScrollView can claim a vertical drag. Relay row-originated vertical gestures
+ * to the single outer scroller while leaving taps to the rows themselves.
+ */
+private class BindingPickerRows(
+    context: Context,
+    private val scroller: ScrollView?
+) : LinearLayout(context) {
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+    private var downY = 0f
+    private var lastY = 0f
+    private var dragging = false
+
+    override fun onInterceptTouchEvent(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downY = event.y
+                lastY = event.y
+                dragging = false
+                parent?.requestDisallowInterceptTouchEvent(true)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (!dragging && abs(event.y - downY) > touchSlop) dragging = true
+                lastY = event.y
+            }
+            MotionEvent.ACTION_UP,
+            MotionEvent.ACTION_CANCEL -> {
+                parent?.requestDisallowInterceptTouchEvent(false)
+                dragging = false
+            }
+        }
+        return dragging
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downY = event.y
+                lastY = event.y
+                dragging = false
+                parent?.requestDisallowInterceptTouchEvent(true)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (!dragging && abs(event.y - downY) > touchSlop) dragging = true
+                if (dragging) {
+                    val dy = (lastY - event.y).roundToInt()
+                    if (dy != 0) scroller?.scrollBy(0, dy)
+                }
+                lastY = event.y
+            }
+            MotionEvent.ACTION_UP,
+            MotionEvent.ACTION_CANCEL -> {
+                parent?.requestDisallowInterceptTouchEvent(false)
+                dragging = false
+            }
+        }
+        return true
     }
 }

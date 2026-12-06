@@ -1,0 +1,38 @@
+{
+  "chatlab": {
+    "version": "0.0.2",
+    "exportedAt": 1703001600
+  },
+  "meta": {
+    "name": "与小明的对话",
+    "platform": "qq",
+    "type": "private"
+  },
+  "members": [
+    {
+      "platformId": "123456789",
+      "accountName": "我"
+    },
+    {
+      "platformId": "987654321",
+      "accountName": "小明"
+    }
+  ],
+  "messages": [
+    {
+      "sender": "123456789",
+      "accountName": "我",
+      "timestamp": 1703001600,
+      "type": 0,
+      "content": "在吗？"
+    },
+    {
+      "sender": "987654321",
+      "accountName": "小明",
+      "timestamp": 1703001620,
+      "type": 25,
+      "content": "在",
+      "replyToMessageId": "msg_not_in_fixture"
+    }
+  ]
+}

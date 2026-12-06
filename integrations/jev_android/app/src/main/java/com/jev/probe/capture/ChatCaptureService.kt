@@ -19,6 +19,7 @@ import android.graphics.Rect
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -34,6 +35,11 @@ import com.jev.probe.core.Prefs
 import com.jev.probe.core.GoutouGuidance
 import com.jev.probe.core.WorkScope
 import com.jev.probe.core.WorkToken
+import com.jev.probe.coach.CoachOrchestrator
+import com.jev.probe.coach.CoachRequest
+import com.jev.probe.coach.CoachResponse
+import com.jev.probe.coach.CoachTask
+import com.jev.probe.coach.EndChatMode
 import com.jev.probe.core.kb.ChatContext
 import com.jev.probe.core.kb.ContextBuilder
 import com.jev.probe.core.kb.ConversationFingerprints
@@ -41,6 +47,8 @@ import com.jev.probe.core.kb.KbStore
 import com.jev.probe.jev.JevClient
 import com.jev.probe.jev.VisionClient
 import com.jev.probe.overlay.OverlayController
+import com.jev.probe.overlay.OverlayCoachRunState
+import com.jev.probe.overlay.OverlayCoachTurn
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.CancellationException
@@ -68,6 +76,445 @@ internal fun reviewConfirmationState(
 }
 
 /**
+ * Floating OPEN/END quick actions. REPLY bypasses this builder so it always
+ * passes through the existing capture and manual-transcript review first.
+ */
+internal fun buildOverlayCoachRequest(
+    task: CoachTask,
+    turn: OverlayCoachTurn,
+    reviewedSnapshot: ChatSnapshot?,
+    contactId: String?,
+    relationship: String
+): CoachRequest? {
+    if (task != CoachTask.OPEN && task != CoachTask.END) return null
+    return CoachRequest(
+        task = task,
+        contactId = contactId.takeIf { turn.includeStoredContext },
+        relationship = relationship.takeIf { turn.includeStoredContext }.orEmpty(),
+        snapshot = reviewedSnapshot.takeIf { turn.includeReviewedChat },
+        userGoal = turn.goal.trim(),
+        endMode = EndChatMode.TEMPORARY_LEAVE
+    )
+}
+
+/** A reviewed transcript is reusable only while the captured conversation is unchanged. */
+internal fun reviewedOverlayCoachSnapshot(
+    current: ChatSnapshot?,
+    reviewed: ChatSnapshot?,
+    pkg: String
+): ChatSnapshot? {
+    if (pkg.isBlank() || current == null || reviewed == null) return null
+    if (current.title != reviewed.title) return null
+    if (current.signature() != reviewed.signature()) return null
+    return reviewed
+}
+
+/** Pure ordering for the chat window to use when the overlay itself owns focus. */
+internal data class ChatWindowCandidate(
+    val index: Int,
+    val packageName: String,
+    val isApplicationWindow: Boolean,
+    val isActive: Boolean,
+    val area: Long
+)
+
+internal enum class BindingChatFrame {
+    READY,
+    WAIT_FOR_CHAT,
+    CHAT_CHANGED,
+    GROUP_CHAT
+}
+
+/**
+ * Validate the chat window behind (or beside) the focusable binding panel.
+ * `rootInActiveWindow` may be our own overlay, so callers must pass the root
+ * selected from AccessibilityService.windows() as [livePackage].
+ */
+internal fun classifyBindingChatFrame(
+    expectedPackage: String,
+    expectedTitle: String?,
+    livePackage: String?,
+    liveSnapshot: ChatSnapshot?,
+    liveRootFound: Boolean,
+    expectedSnapshot: ChatSnapshot? = null
+): BindingChatFrame {
+    if (expectedPackage.isBlank() || !liveRootFound || livePackage.isNullOrBlank()) {
+        return BindingChatFrame.WAIT_FOR_CHAT
+    }
+    if (livePackage != expectedPackage) return BindingChatFrame.CHAT_CHANGED
+    if (liveSnapshot?.isGroup == true) return BindingChatFrame.GROUP_CHAT
+    val expected = expectedTitle?.trim().orEmpty()
+    val live = liveSnapshot?.title?.trim().orEmpty()
+    if (expected.isNotEmpty() && live.isNotEmpty() && !expected.equals(live, ignoreCase = true)) {
+        return BindingChatFrame.CHAT_CHANGED
+    }
+    if (live.isEmpty() && expectedSnapshot != null && liveSnapshot != null &&
+        ConversationSwitch.isDifferentByMessages(
+            expectedSnapshot.messages.map { it.text },
+            liveSnapshot.messages.map { it.text }
+        )) {
+        return BindingChatFrame.CHAT_CHANGED
+    }
+    return BindingChatFrame.READY
+}
+
+/** An opaque window must be chosen by the user, never pre-selected by a single app binding. */
+internal fun bindingSelectedContactId(title: String?, inferredContactId: String?): String? =
+    inferredContactId?.takeIf { !title.isNullOrBlank() }
+
+/** The Android window type, reduced to what the foreground decision needs. */
+internal enum class ForegroundLayerType {
+    APPLICATION,
+    INPUT_METHOD,
+    SYSTEM_OVERLAY,
+    ACCESSIBILITY_OVERLAY
+}
+
+internal data class ForegroundWindowLayer(
+    val id: Int,
+    val packageName: String?,
+    val type: ForegroundLayerType,
+    val active: Boolean
+)
+
+/**
+ * A WINDOW_STATE_CHANGED can be emitted by an IME or a system popup while the
+ * chat stays underneath. Never replace the stable application with that layer.
+ */
+internal fun accessibleForegroundLayer(
+    eventPackage: String?,
+    eventWindowId: Int?,
+    windows: List<ForegroundWindowLayer>
+): ForegroundWindowLayer? {
+    val event = windows.firstOrNull { it.id == eventWindowId }
+    val application = windows.filter { it.type == ForegroundLayerType.APPLICATION }
+    return event?.takeIf { it.type != ForegroundLayerType.APPLICATION }
+        ?: application.firstOrNull { it.packageName == eventPackage }
+        ?: application.firstOrNull { it.active }
+        ?: application.firstOrNull()
+        ?: windows.firstOrNull { it.active }
+}
+
+/**
+ * An application layer already in the window list is not enough to prove the
+ * event is a navigation. Content/caret bursts must not bring a hidden bubble
+ * back; only a fresh WINDOW_STATE_CHANGED may do that.
+ */
+internal fun requiresFreshChatWindowEvent(
+    layer: ForegroundWindowLayer?,
+    stableMatches: Boolean
+): Boolean =
+    layer?.type == ForegroundLayerType.APPLICATION && !stableMatches
+
+internal enum class OverlaySurface { SHOW, HIDE, NONE }
+
+/**
+ * Single service decision for every real event: hide our Activity immediately,
+ * otherwise combine the Tracker with the root's actual package. A content event
+ * can never display a bubble when the app layer or visible chat no longer match.
+ */
+internal fun serviceOverlaySurface(
+    stableMatches: Boolean,
+    appLayerMatches: Boolean,
+    visibleChatMatches: Boolean,
+    ownActivity: Boolean,
+    stableOverlayAllowed: Boolean
+): OverlaySurface = when {
+    ownActivity -> OverlaySurface.HIDE
+    stableMatches && !stableOverlayAllowed -> OverlaySurface.NONE
+    stableMatches && appLayerMatches && visibleChatMatches && stableOverlayAllowed ->
+        OverlaySurface.SHOW
+    stableMatches -> OverlaySurface.HIDE
+    stableOverlayAllowed && appLayerMatches && visibleChatMatches -> OverlaySurface.HIDE
+    else -> OverlaySurface.NONE
+}
+
+/**
+ * Decide whether this event may reveal the overlay. A first enable accepts a
+ * content event only with true application-layer evidence for the target; an
+ * unrelated/foreign event package is never optimistic. Later reveals need a
+ * fresh WINDOW_STATE_CHANGED, never old content.
+ */
+internal fun serviceMayShowFirstFrame(
+    firstEnable: Boolean,
+    freshWindowEvent: Boolean,
+    appLayerMatches: Boolean,
+    eventLayerIsApplication: Boolean
+): Boolean = (firstEnable && appLayerMatches && eventLayerIsApplication) ||
+    (!firstEnable && freshWindowEvent)
+
+/**
+ * A fresh foreign WINDOW_STATE_CHANGED must win over any root pre-fetch. A root
+ * may still name WeChat while its window is already behind a newly launched app.
+ */
+internal fun isForeignWindowStateEvent(
+    eventType: Int,
+    eventPackage: String?,
+    ownPackage: String
+): Boolean = eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+    eventPackage != null && eventPackage != ownPackage &&
+    eventPackage !in ForegroundApp.overlayPackages
+
+/**
+ * Whether a foreign-app hold blocks this event. A target chat's fresh
+ * WINDOW_STATE_CHANGED is current navigation and always clears it; only stale
+ * chat content/caret/scroll events remain suppressed for the short hold.
+ */
+internal fun foreignHoldClearsFor(
+    eventType: Int,
+    eventPackage: String?,
+    targetPackage: String
+): Boolean = eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+    eventPackage == targetPackage
+
+/** Maps a real accessibility event through Tracker before the service acts on it. */
+internal fun trackForegroundEvent(
+    tracker: ForegroundApp.Tracker,
+    ownPackage: String,
+    eventPackage: String?,
+    eventWindowId: Int?,
+    windows: List<ForegroundWindowLayer>,
+    previousOverlayAllowed: Boolean
+): ForegroundDecision {
+    val layer = accessibleForegroundLayer(eventPackage, eventWindowId, windows)
+    val role = when (layer?.type) {
+        ForegroundLayerType.INPUT_METHOD -> ForegroundApp.WindowRole.InputMethod
+        ForegroundLayerType.SYSTEM_OVERLAY -> ForegroundApp.WindowRole.SystemOverlay
+        ForegroundLayerType.ACCESSIBILITY_OVERLAY ->
+            if (layer.packageName == ownPackage) ForegroundApp.WindowRole.OwnOverlay
+            else ForegroundApp.WindowRole.SystemOverlay
+        ForegroundLayerType.APPLICATION -> ForegroundApp.WindowRole.Application
+        null -> ForegroundApp.WindowRole.Application
+    }
+    val decision = tracker.observe(ForegroundApp.Observation(
+        packageName = layer?.packageName ?: eventPackage,
+        role = role
+    ))
+    val allowed = if (decision.overlayEffect == ForegroundApp.OverlayEffect.PRESERVE) {
+        previousOverlayAllowed
+    } else {
+        decision.overlayAllowed
+    }
+    return ForegroundDecision(
+        decision = decision,
+        overlayAllowed = allowed,
+        packageName = layer?.packageName ?: eventPackage
+    )
+}
+
+internal data class ForegroundDecision(
+    val decision: ForegroundApp.Decision,
+    val overlayAllowed: Boolean,
+    val packageName: String?
+)
+
+/**
+ * Build the tracker only from an attached service package. AccessibilityService
+ * property initialization happens before Android attaches its Context, where
+ * packageName is null; constructing a Tracker there crashes process startup.
+ */
+internal fun createForegroundTracker(
+    ownPackage: String?,
+    adapterPackages: Set<String>
+): ForegroundApp.Tracker? = ownPackage
+    ?.trim()
+    ?.takeIf { it.isNotEmpty() }
+    ?.let { ForegroundApp.Tracker(it, adapterPackages) }
+
+/** The tracker result plus whether a real own Activity (not our overlay) caused it. */
+internal data class ForegroundObservation(
+    val decision: ForegroundDecision,
+    val ownActivity: Boolean
+)
+
+/**
+ * A title-picker start is finished either by a verified chat or by the retry
+ * budget. There is no third "silent return" state: the caller must report it.
+ */
+internal fun titleCalibrationWaitDone(
+    attempt: Int,
+    maxAttempts: Int,
+    chatReady: Boolean
+): Boolean = chatReady || attempt >= maxAttempts
+
+internal fun titleCalibrationBlocker(
+    serviceActive: Boolean,
+    reviewPending: Boolean,
+    analyzing: Boolean,
+    chatPackage: String?
+): String? = when {
+    !serviceActive -> "服务尚未就绪或已暂停。请确认悬浮助手已启用，再重试。"
+    reviewPending -> "请先完成或取消当前核对，再设置标题识别区域。"
+    analyzing -> "当前会话正在分析，请稍后或取消本轮后再设置标题区域。"
+    chatPackage.isNullOrBlank() -> "无法读取当前聊天窗口。请回到微信或 QQ 的一对一聊天后重试。"
+    chatPackage != "com.tencent.mm" && chatPackage != "com.tencent.mobileqq" ->
+        "标题区域仅支持微信和 QQ。请回到对应的一对一聊天后重试。"
+    else -> null
+}
+
+/** The conversation that existed just before a title-region screenshot. */
+internal data class TitleCalibrationAnchor(
+    val packageName: String,
+    val title: String?,
+    val messages: List<Msg>
+) {
+    /**
+     * A changed title is a different person. An opaque WeChat/QQ window may have
+     * new messages since the click, but at least one previously visible line must
+     * still be present. A missing window or empty shared text is never accepted.
+     */
+    fun stillDescribes(live: ChatSnapshot, expectedPackage: String?): Boolean {
+        if (packageName != expectedPackage || live.isGroup) return false
+        val expected = title?.trim().orEmpty()
+        val actual = live.title?.trim().orEmpty()
+        if (expected.isNotEmpty()) {
+            return actual.isEmpty() || expected.equals(actual, ignoreCase = true)
+        }
+        if (actual.isNotEmpty()) return false
+        val earlier = messages.mapNotNull { it.text.trim().lowercase().takeIf(String::isNotEmpty) }.toSet()
+        val now = live.messages.mapNotNull { it.text.trim().lowercase().takeIf(String::isNotEmpty) }
+        return earlier.isNotEmpty() && now.any { it in earlier }
+    }
+}
+
+internal fun selectChatWindowCandidate(
+    candidates: List<ChatWindowCandidate>,
+    preferredPackage: String?,
+    ownPackage: String,
+    supportedPackages: Set<String>
+): ChatWindowCandidate? {
+    val preferred = preferredPackage?.takeIf { it.isNotBlank() && it != ownPackage }
+    return candidates.asSequence()
+        .filter { it.packageName != ownPackage }
+        .filter { it.packageName == preferred || it.packageName in supportedPackages }
+        .sortedWith(
+            compareByDescending<ChatWindowCandidate> { it.packageName == preferred }
+                .thenByDescending { it.packageName in supportedPackages }
+                .thenByDescending { it.isApplicationWindow }
+                .thenByDescending { it.isActive }
+                .thenByDescending { it.area }
+                .thenBy { it.index }
+        )
+        .firstOrNull()
+}
+
+/**
+ * The identity snapshot may come from the current, not-yet-reviewed capture.
+ * It is never sent to the model as transcript context. It is used only to bind
+ * a later fill click to the chat that was current when the user made the request.
+ */
+internal fun overlayCoachFillTarget(
+    current: ChatSnapshot?,
+    manualTitle: String?,
+    pkg: String
+): ChatSnapshot? {
+    if (pkg.isBlank()) return null
+    val title = current?.title?.takeIf { it.isNotBlank() }
+        ?: manualTitle?.takeIf { it.isNotBlank() }
+    return current?.copy(title = title ?: current.title)
+        ?: ChatSnapshot(title, emptyList())
+}
+
+/**
+ * Freeze the original conversation identity when a reply result is produced.
+ * The generation-time current snapshot is used only after it is proven to be
+ * the same conversation as the user-reviewed snapshot.
+ */
+internal fun replyFillTarget(
+    generationCurrent: ChatSnapshot?,
+    reviewed: ChatSnapshot?,
+    manualTitle: String?,
+    pkg: String
+): ChatSnapshot? {
+    val validatedCurrent = generationCurrent?.takeIf {
+        reviewed != null && chatIdentityMatchesForWrite(reviewed, it)
+    }
+    return overlayCoachFillTarget(validatedCurrent ?: reviewed, manualTitle, pkg)
+}
+
+/**
+ * Fail closed before writing a draft or accepting a reviewed transcript. A
+ * readable title is sufficient. For opaque windows, require at least two shared
+ * substantive messages so a stale confirmed name cannot authorize the wrong chat.
+ */
+internal fun chatIdentityMatchesForWrite(
+    expected: ChatSnapshot,
+    live: ChatSnapshot
+): Boolean {
+    if (expected.isGroup || live.isGroup) return false
+    val expectedTitle = expected.title?.trim().orEmpty()
+    val liveTitle = live.title?.trim().orEmpty()
+    if (expectedTitle.isNotEmpty() && liveTitle.isNotEmpty()) {
+        return expectedTitle.equals(liveTitle, ignoreCase = true)
+    }
+    if (expectedTitle.isNotEmpty() || liveTitle.isNotEmpty()) return false
+    fun substantive(messages: List<Msg>): Set<String> = messages.mapNotNull {
+        it.text.trim().lowercase().takeIf { text -> text.length >= 2 }
+    }.toSet()
+    val expectedMessages = substantive(expected.messages)
+    val liveMessages = substantive(live.messages)
+    if (expectedMessages.isEmpty() || liveMessages.isEmpty()) return false
+    return expectedMessages.count { it in liveMessages } >= 2
+}
+
+/**
+ * Only an exact whole-composer replacement is a successful fill. Prefix/suffix
+ * concatenation with a user draft is a hard failure and must never be reported
+ * as success or trigger another write.
+ */
+internal fun readbackIsExactCandidate(actual: String?, expected: String): Boolean =
+    !expected.isBlank() && actual == expected
+
+/** EditText exposes its hint as text on some Android/OEM accessibility trees. */
+internal fun composerDraftText(nodeText: String?, showingHint: Boolean): String =
+    if (showingHint) "" else nodeText.orEmpty()
+
+/** No message text, title or draft is included in fill diagnostics. */
+internal enum class FillVerifyStep { ROOT, EXTRACT, IDENTITY, EDITOR, DRAFT }
+
+internal data class FillVerifyResult(val step: FillVerifyStep?, val found: Boolean)
+
+/**
+ * Classifies why a composer recheck did not yield a writable editor. The
+ * original cause is preserved so retries can distinguish a transient missing
+ * node from a nonempty draft or a different conversation.
+ */
+internal fun classifyFillVerification(
+    hasRoot: Boolean,
+    hasExtractedSnapshot: Boolean,
+    identityMatches: Boolean,
+    hasEditor: Boolean,
+    draftIsEmpty: Boolean
+): FillVerifyResult = when {
+    !hasRoot -> FillVerifyResult(FillVerifyStep.ROOT, false)
+    !hasExtractedSnapshot -> FillVerifyResult(FillVerifyStep.EXTRACT, false)
+    !identityMatches -> FillVerifyResult(FillVerifyStep.IDENTITY, false)
+    !hasEditor -> FillVerifyResult(FillVerifyStep.EDITOR, false)
+    !draftIsEmpty -> FillVerifyResult(FillVerifyStep.DRAFT, false)
+    else -> FillVerifyResult(null, true)
+}
+
+/** A transiently unreadable title must not authorise a write. */
+internal fun fillRetryAllowed(result: FillVerifyResult, attempt: Int, maxAttempts: Int): Boolean =
+    !result.found && attempt < maxAttempts &&
+        result.step != null && result.step != FillVerifyStep.DRAFT
+
+/**
+ * Readback accepts exactly the candidate the fill just wrote. Any other draft
+ * stays a failure; it never authorises another write or a send.
+ */
+internal fun composeDraftReadback(nodeText: String?, showingHint: Boolean): String? =
+    if (showingHint) null else nodeText
+
+/** Readback must prove the original conversation and composer are still current. */
+internal fun readbackMatchesTarget(
+    expected: String,
+    actualDraft: String?,
+    identityMatches: Boolean,
+    hasEditor: Boolean
+): Boolean = hasEditor && identityMatches && actualDraft == expected
+
+/**
  * The live capture service (registered under a disguised class name so WeChat
  * exposes its node tree — see the disguised subclass). It reads whichever
  * adapted chat app is in the foreground, detects a new incoming message from the
@@ -89,30 +536,75 @@ open class ChatCaptureService : AccessibilityService() {
     /** Adapted chat apps, keyed by package name. */
     private val adapters = listOf(WeChatAdapter(), QQAdapter(), XAdapter(), FeishuAdapter()).associateBy { it.pkg }
 
-    /** Submit to the worker, ignoring rejection after the service is torn down
-     *  (a stale overlay callback must never crash the process). */
-    private fun submit(token: WorkToken = session.current, task: () -> Unit) {
-        if (!session.isCurrent(token)) return
+    /**
+     * Submit work under its own token. [token] gates the queued task, and the
+     * caller may supply a separate [scope] whose cancellation also stops the
+     * running task. Fill uses this so a result page closing cannot cancel the
+     * write the user just started.
+     */
+    private fun submit(
+        token: WorkToken = session.current,
+        scope: WorkToken = token,
+        task: () -> Unit
+    ) {
+        if (!token.isActive() || !scope.isActive()) return
         val future = FutureTask<Unit> {
-            try { WorkScope.run(token, task) }
+            try { WorkScope.run(scope, task) }
             catch (_: CancellationException) { }
         }
-        val detach = token.onCancel { future.cancel(true) }
-        try { worker.execute { try { future.run() } finally { detach() } } }
-        catch (_: RejectedExecutionException) { detach(); future.cancel(true) }
+        val detachToken = token.onCancel { future.cancel(true) }
+        val detachScope = if (scope === token) null else scope.onCancel { future.cancel(true) }
+        try {
+            worker.execute {
+                try { future.run() }
+                finally { detachToken(); detachScope?.invoke() }
+            }
+        } catch (_: RejectedExecutionException) {
+            detachToken(); detachScope?.invoke(); future.cancel(true)
+        }
     }
     private lateinit var prefs: Prefs
     private var overlay: OverlayController? = null
     private val session = CaptureSession { ::prefs.isInitialized && prefs.enabled }
     private var detachPrefs: (() -> Unit)? = null
+    private val coachOrchestrator by lazy { CoachOrchestrator(this) }
+    private var overlayCoachToken: com.jev.probe.core.WorkToken? = null
+    private var overlayCoachRunId: Any? = null
+    /** Sticky cancellation gate shared by the UI and worker delivery. */
+    private var coachRunGate = OverlayCoachRunState()
+    private var overlayCoachAction: CoachTask? = null
+    private var overlayCoachGoal: String = ""
+    private var overlayCoachSnapshot: ChatSnapshot? = null
+    private var overlayCoachPkg: String = ""
 
     private var lastSignature: String = ""
     private var activePkg: String? = null
+    /**
+     * UI visibility must never reveal an overlay from an optimistic window read.
+     * It follows only a definitive Tracker SHOW decision; a visible chat window
+     * alone is not proof that the chat app is the foreground application.
+     */
+    @Volatile private var stableChatAllowed: Boolean = false
+    @Volatile private var foregroundAllowed = false
+    /** True until the first definitive chat application is shown in this process. */
+    @Volatile private var firstForegroundEnablePending = false
+    /** A stale chat event may not re-show the bubble shortly after an app switch. */
+    @Volatile private var foreignForegroundHoldUntil = 0L
+    private var allowedPackage: String = ""
+    /** Built only after the service is attached; packageName is null before that. */
+    private var foregroundTracker: ForegroundApp.Tracker? = null
 
     /** Manual identity only survives the current capture round, never an app switch. */
     private var externalCapturePending = false
+    @Volatile private var reviewCommitPending = false
+    @Volatile private var serviceDestroyed = false
+    private val fillLifecycle = WorkToken { ::prefs.isInitialized && prefs.enabled && !serviceDestroyed }
+    private val fillTokenLock = Any()
+    @Volatile private var fillToken: WorkToken? = null
     private var projectionStartPending = false
     private var backfillTitle: String? = null
+    /** Package whose chat window the running backfill may read and scroll. */
+    private var backfillPkg: String? = null
     /** (pkg|bindingTitle|alias) already requested, so we write once. */
     private val aliasWrites = HashSet<String>()
     /** bindings whose fingerprint has already been grown this session. */
@@ -125,8 +617,18 @@ open class ChatCaptureService : AccessibilityService() {
         val snapshot = pendingSnapshot
         if (snapshot != null) reviewSnapshot(snapshot, activePkg ?: foregroundPkg ?: "")
     }
+    /** Coalesces typeAllMask content/scroll bursts before any node-tree walk. */
+    private var accessibilityScanScheduled = false
+    private val captureAfterAccessibilityBurst = Runnable {
+        accessibilityScanScheduled = false
+        if (prefs.enabled && foregroundAllowed && session.current.isActive() && !session.reviewPending) {
+            maybeCapture()
+        }
+    }
     private var pendingSnapshot: ChatSnapshot? = null
     @Volatile private var currentSnapshot: ChatSnapshot? = null
+    /** Only a snapshot the user explicitly confirmed may enter an overlay coach turn. */
+    @Volatile private var lastReviewedSnapshot: ChatSnapshot? = null
     private var foregroundPkg: String? = null
 
     // ---- OCR path (B stage). Everything here runs on the main thread: the
@@ -134,8 +636,11 @@ open class ChatCaptureService : AccessibilityService() {
     private val screenCapture by lazy {
         ScreenCapture(this,
             hideOverlay = { overlay?.setHiddenForShot(true) },
-            restoreOverlay = { overlay?.setHiddenForShot(false) })
+            restoreOverlay = { overlay?.setHiddenForShot(false) },
+            windowForShot = { titleShotWindow })
     }
+    /** The actual app window to photograph; never a focusable overlay or IME. */
+    private var titleShotWindow: AccessibilityNodeInfo? = null
     private val ocr = MlKitOcr()
     private var ocrBusy = false
     private var lastAnalysis: com.jev.probe.core.Analysis? = null
@@ -148,33 +653,63 @@ open class ChatCaptureService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        // packageName and Context are valid only after Android attaches the service.
+        foregroundTracker = createForegroundTracker(packageName, adapters.keys)
         prefs = Prefs(this)
+        // No overlay has ever been shown by this process yet. The first visible
+        // chat application is therefore the proof that the bubble may appear;
+        // otherwise the "needs a fresh window event" guard waits forever.
+        firstForegroundEnablePending = true
         session.setEnabled(prefs.enabled)
         overlay = OverlayController(this)
-        overlay?.onHidden = { cancelWork() }
+        // Dismissing the bubble hides only that overlay. It must not clear the
+        // captured conversation or the stable WeChat/QQ foreground state.
+        overlay?.onHidden = { cancelOverlayCoach() }
+        overlay?.onPanelClosed = { cancelOverlayCoach(refreshMenu = true) }
         detachPrefs = prefs.observeEnabled { enabled ->
             session.setEnabled(enabled)
+            if (!enabled) cancelFill()
             cancelWork()
             if (!enabled) overlay?.hide() else maybeCapture()
         }
         overlay?.onManualAnalyze = {
           guarded("analyze") {
-            if (!session.reviewPending) {
-                // Re-read the screen: a cached snapshot may belong to the chat the
-                // user was in before returning to the list and opening another one.
-                val root = rootInActiveWindow
-                val pkg = root?.packageName?.toString().orEmpty()
-                val adapter = adapters[pkg]
-                val live = root?.let { r -> adapter?.extract(r, resources) }
-                if (live != null && live.messages.isNotEmpty()) {
-                    maybeCapture()
-                    val fresh = currentSnapshot
-                    if (fresh != null && fresh.messages.isNotEmpty()) {
-                        reviewSnapshot(fresh, pkg)
-                    }
-                } else {
-                    ocrCaptureManual()
-                }
+            if (!foregroundAllowed || !session.current.isActive() ||
+                (allowedPackage.isNotEmpty() && allowedPackage !in ForegroundApp.overlayPackages)) {
+                overlay?.showError("当前不在微信或 QQ。请回到一对一聊天后再点「分析当前对话」。")
+                return@guarded
+            }
+            if (session.analyzing) {
+                overlay?.toast("正在分析当前会话，请稍候")
+                return@guarded
+            }
+            if (session.reviewPending) {
+                overlay?.toast("请先在核对页点「确认原文并分析」，或放弃本轮后重试。")
+                return@guarded
+            }
+            // Re-read exactly once. The old path walked the tree here and then
+            // walked it again inside maybeCapture(), doubling the main-thread
+            // cost precisely when the user was waiting for a tap to respond.
+            val liveChat = currentChatRoot()
+            val root = liveChat?.root
+            val pkg = liveChat?.pkg.orEmpty()
+            if (root == null || pkg.isBlank() || pkg == packageName) {
+                overlay?.showError("当前没有可读取的聊天窗口。请先打开一对一聊天，或导入聊天截图。")
+                return@guarded
+            }
+            if (pkg !in adapters || pkg !in ForegroundApp.overlayPackages) {
+                overlay?.showError("当前只支持微信或 QQ 的一对一聊天。请回到聊天后重试。")
+                return@guarded
+            }
+            main.removeCallbacks(captureAfterAccessibilityBurst)
+            accessibilityScanScheduled = false
+            maybeCapture(root)
+            val fresh = currentSnapshot
+            if (fresh != null && fresh.messages.isNotEmpty() &&
+                boundContact(fresh.title, pkg) != null) {
+                reviewSnapshot(fresh, pkg)
+            } else {
+                overlay?.showError("当前没有读到可核对的聊天文字。请点“重新识别”，或导入聊天截图。")
             }
           }
         }
@@ -227,7 +762,13 @@ open class ChatCaptureService : AccessibilityService() {
                         main.post {
                             if (session.isCurrent(token) && snapshotIsCurrent(snapshot, pkg)) {
                                 lastAnalysis = analysis.copy(rankedReplies = ranked)
-                                overlay?.showReplies(ranked) { text -> fillInput(text, snapshot, pkg) }
+                                // This callback already revalidated the original round.
+                                // Freeze its current identity before the result can be clicked.
+                                val fillTarget = replyFillTarget(
+                                    currentSnapshot, snapshot, manualWindowTitle, pkg)
+                                overlay?.showReplies(ranked) { text ->
+                                    fillReplyCandidate(text, fillTarget, pkg)
+                                }
                             }
                         }
                     } catch (e: Exception) {
@@ -236,8 +777,10 @@ open class ChatCaptureService : AccessibilityService() {
                 }
             }
         }
-        overlay?.onOpenChat = { openCoach("open", null, autoStart = true) }
-        overlay?.onEndChat = { mode -> openCoach("end", mode, autoStart = true) }
+        overlay?.onOverlayCoach = { task, turn ->
+            guarded("overlay-coach") { startOverlayCoach(task, turn) }
+        }
+        overlay?.onOverlayCoachCancel = { cancelOverlayCoach() }
         overlay?.onConsult = { openCoach("consult", null, autoStart = false) }
         overlay?.onSaveContact = { guarded("bind") { showBinding() } }
         overlay?.onProjectionCapture = { guarded("projection") { startExternalCapture(false) } }
@@ -275,79 +818,320 @@ open class ChatCaptureService : AccessibilityService() {
         // HyperOS may kill and restart us. On (re)connect, proactively re-show the
         // bubble for whatever chat is already open, so it comes back on its own
         // instead of waiting for the user to scroll.
-        main.postDelayed({ if (prefs.enabled) runCatching { maybeCapture() } }, 900)
+        main.postDelayed({
+            if (prefs.enabled) runCatching { refreshForegroundFromWindows() }
+        }, 900)
+        // If no chat window event reaches the service, keep the failure visible
+        // in diagnostics instead of an intermittently empty screen. This does
+        // not create or reveal any overlay by itself.
+        main.postDelayed({
+            if (prefs.enabled && !foregroundAllowed) {
+                android.util.Log.w(TAG, "overlay not visible after attach; waiting for chat window event")
+            }
+        }, FIRST_VISIBILITY_WARN_MS)
         Log.i(TAG, "capture service connected")
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
-        if (!prefs.enabled) { session.setEnabled(false); overlay?.hide(); return }
+        if (!prefs.enabled) {
+            session.setEnabled(false)
+            stableChatAllowed = false
+            foregroundAllowed = false
+            overlay?.setForegroundAllowed(false)
+            overlay?.hide()
+            return
+        }
         session.setEnabled(true)
 
         val type = event.eventType
-        // showReview() makes the overlay focusable so its EditText can be
-        // corrected. That focus transition emits accessibility window events,
-        // while rootInActiveWindow may report either our overlay or the chat app
-        // underneath. Neither is a real navigation, so review/cancel must remain
-        // the sole owners of this panel until the user chooses one.
-        if (externalCapturePending || shouldIgnoreAccessibilityEvents(session.reviewPending)) return
-        if (manualWindowTitle != null && type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-            // Our own overlay taking focus for the binding/review editor, and IME
-            // windows, are not navigation. Only a real departure from the chat
-            // window invalidates a binding the user already confirmed.
-            val liveRoot = rootInActiveWindow
-            val livePkg = liveRoot?.packageName?.toString()
-            val stillInChat = liveRoot?.let { adapters[activePkg]?.extract(it, resources) } != null
+        val scanAction = AccessibilityEventPolicy.scanAction(type)
+        if (scanAction == AccessibilityScanAction.IGNORE) return
+
+        val observation = observeForegroundEvent(event) ?: return
+        val effect = observation.decision.decision.overlayEffect
+        val reviewOwnsPanel = externalCapturePending || reviewCommitPending ||
+            shouldIgnoreAccessibilityEvents(session.reviewPending)
+        val rootHit = currentChatRoot()
+        val visibleChatPackage = rootHit?.pkg
+        val eventPackage = event.packageName?.toString()
+
+        if (effect == ForegroundApp.OverlayEffect.HIDE) {
+            stableChatAllowed = false
+            applyForeignForeground(observation, cancelWork = true)
+            // A SPI/priority change can hide the foreign application window
+            // itself (the current QA harness is one such surface). The Tracker
+            // then names the old chat from the stale window list. Hide is safe
+            // to keep; re-enable only on a fresh WINDOW_STATE_CHANGED with a
+            // visible chat root, handled by the normal event path below.
+            main.postDelayed({ if (prefs.enabled) runCatching { confirmAfterForeignHide() } }, FOREIGN_FOCUS_RECHECK_MS)
+            return
+        }
+
+        if (effect == ForegroundApp.OverlayEffect.PRESERVE) {
+            // Our own overlay, IME or system popup is not navigation. A real own
+            // Activity event, however, has no chat beneath it and must hide.
+            if (observation.ownActivity) {
+                applyForeignForeground(observation, cancelWork = true)
+                return
+            }
+            if (reviewOwnsPanel && visibleChatPackage != null) {
+                activePkg = visibleChatPackage
+            }
+            if (foregroundAllowed) overlay?.setForegroundAllowed(true)
+            return
+        }
+
+        // A definitive Tracker SHOW can create the bubble even while the
+        // synthetic/OEM accessibility tree has no root. Root availability is
+        // required for transcript extraction, not for placing the overlay.
+        val pkg = observation.decision.packageName ?: return
+        // A real WINDOW_STATE_CHANGED from the target chat is current evidence.
+        // Clear the short foreign hold before any hold-based early return; that
+        // hold exists only to suppress stale content from the previous chat.
+        val freshTargetChatWindow = foreignHoldClearsFor(type, eventPackage, pkg)
+        if (freshTargetChatWindow) foreignForegroundHoldUntil = 0L
+        val blockedByForeignHold = SystemClock.uptimeMillis() < foreignForegroundHoldUntil &&
+            !freshTargetChatWindow
+        if (blockedByForeignHold) return
+        if (pkg !in adapters || pkg !in ForegroundApp.overlayPackages) return
+        val foregroundLayers = accessibilityWindowLayers()
+        val appLayer = accessibleForegroundLayer(null, null, foregroundLayers)
+        val eventIsChatWindow = type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            eventPackage == pkg
+        // A content/caret event is trustworthy only when an application-layer
+        // window is actually on top for the target. A WINDOW_STATE_CHANGED for
+        // the target is its own current evidence. Foreign events never enter.
+        val appLayerMatches = (appLayer?.type == ForegroundLayerType.APPLICATION &&
+            appLayer.packageName == pkg) || visibleChatPackage == pkg || eventIsChatWindow
+        val eventLayerIsApplication = eventIsChatWindow ||
+            (appLayer?.type == ForegroundLayerType.APPLICATION &&
+                appLayer.packageName == pkg && eventPackage == pkg)
+        val firstEnable = firstForegroundEnablePending && !stableChatAllowed && !foregroundAllowed
+        if (!serviceMayShowFirstFrame(
+                firstEnable = firstEnable,
+                freshWindowEvent = type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
+                appLayerMatches = appLayerMatches,
+                eventLayerIsApplication = eventLayerIsApplication
+            )) return
+        // A fresh unrelated application event must never reveal the bubble even
+        // if the layered window fallback still names the old chat.
+        if (isForeignWindowStateEvent(type, eventPackage, packageName) &&
+            eventPackage != pkg) return
+        if (reviewOwnsPanel) {
+            // The menu/review owns the panel, but the real chat package is still
+            // needed after it releases focus.
+            activePkg = pkg
+            allowedPackage = pkg
+            return
+        }
+
+        val wasAllowed = foregroundAllowed
+        allowedPackage = pkg
+        activePkg = pkg
+        // Showing the bubble is not proof that the chat is stable. Only a real
+        // window/root match may release the fresh-event gate for later content.
+        if (!wasAllowed) {
+            foregroundAllowed = true
+            overlay?.setForegroundAllowed(true)
+            overlay?.showBubbleOnly()
+        }
+        if (rootHit == null) return
+        if (!stableChatAllowed || firstEnable || !wasAllowed) {
+            stableChatAllowed = true
+            firstForegroundEnablePending = false
+            overlay?.showBubbleOnly()
+        }
+
+        val hit = rootHit ?: return
+        if (scanAction == AccessibilityScanAction.DEFER) {
+            // A full adapter extract loads every text node and can touch the
+            // binding store. Coalesce caret/timestamp animations into one scan.
+            if (!accessibilityScanScheduled) {
+                accessibilityScanScheduled = true
+                main.postDelayed(captureAfterAccessibilityBurst, ACCESSIBILITY_SCAN_DEBOUNCE_MS)
+            }
+            return
+        }
+
+        if (manualWindowTitle != null) {
+            val stillInChat = adapters[pkg]?.extract(hit.root, resources) != null
             if (ConversationSwitch.invalidatesOpaqueBinding(
-                    event.packageName?.toString(), activePkg, packageName, livePkg, stillInChat)) {
+                    eventPackage, pkg, packageName, visibleChatPackage, stillInChat)) {
                 cancelWork("opaque-binding-invalidated")
             }
         }
+        maybeCapture(hit.root)
+    }
 
-        // Decide "did we leave the chat app" from the REAL active window, not the
-        // event's package. The event package can be an IME (e.g. com.tencent.wetype)
-        // or the status bar while the chat app is still foreground — keying off it
-        // made the bubble flicker (hide → re-show → hide…). rootInActiveWindow stays
-        // on the chat app while the keyboard is up, so this is stable.
-        //
-        // An app with no adapter is NOT a reason to take the bubble away: the only
-        // way into DingTalk / Telegram / anything else is the bubble menu's
-        // "截屏识别一次", and a bubble that is gone cannot be tapped. So we park
-        // the idle bubble there instead — still no automatic capture, no analysis.
-        // The bubble does come off for places where it would only be in the way:
-        // our own settings screens, the launcher, and the system UI.
-        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-            val fg = rootInActiveWindow?.packageName?.toString()
-            when (ForegroundApp.classify(fg, packageName, adapters.keys)) {
-                ForegroundApp.Kind.ChatApp -> Unit // handled below by maybeCapture()
-                ForegroundApp.Kind.OwnApp -> {
-                    // Our overlay window took/released focus. This is not a
-                    // navigation: keep the round (and an in-flight fill) alive and
-                    // leave the panel exactly as the user left it.
-                    foregroundPkg = packageName
-                    return
-                }
-                ForegroundApp.Kind.Foreign -> {
-                    if (ForegroundApp.shouldCancelWork(ForegroundApp.Kind.Foreign)) cancelWork("foreign-app:$fg")
-                    foregroundPkg = fg
-                    val home = fg?.contains("launcher", ignoreCase = true) == true ||
-                        fg == "com.miui.home" || fg == "com.android.systemui"
-                    if (home) overlay?.hide() else overlay?.showIdle(null)
-                    return
-                }
+    /**
+     * A window-list fallback can name the old chat once a foreign SPI window
+     * disappears. Re-evaluate only after a safe delay, and never restore from a
+     * stale content event: a fresh visible chat application is required.
+     */
+    private fun confirmAfterForeignHide() {
+        if (foregroundAllowed) return
+        val now = SystemClock.uptimeMillis()
+        if (now < foreignForegroundHoldUntil) {
+            main.postDelayed({ if (prefs.enabled) confirmAfterForeignHide() },
+                (foreignForegroundHoldUntil - now + 50L).coerceAtMost(500L))
+            return
+        }
+        val observation = observeForegroundEvent(null) ?: return
+        val decision = observation.decision.decision
+        val pkg = observation.decision.packageName ?: return
+        if (decision.overlayEffect != ForegroundApp.OverlayEffect.SHOW ||
+            pkg !in ForegroundApp.overlayPackages) return
+        val appLayer = accessibleForegroundLayer(null, null, accessibilityWindowLayers())
+        if (appLayer?.type != ForegroundLayerType.APPLICATION || appLayer.packageName != pkg) return
+        val hit = currentChatRoot(pkg)
+        allowedPackage = pkg
+        activePkg = pkg
+        stableChatAllowed = true
+        firstForegroundEnablePending = false
+        foregroundAllowed = true
+        overlay?.setForegroundAllowed(true)
+        overlay?.showBubbleOnly()
+        hit?.let { maybeCapture(it.root) }
+    }
+
+    /** Recovery after service reconnect: show only from a definitive window list. */
+    private fun refreshForegroundFromWindows() {
+        val observation = observeForegroundEvent(null) ?: return
+        if (observation.decision.decision.overlayEffect == ForegroundApp.OverlayEffect.HIDE) {
+            stableChatAllowed = false
+            applyForeignForeground(observation, cancelWork = true)
+            return
+        }
+        if (observation.decision.decision.overlayEffect != ForegroundApp.OverlayEffect.SHOW) return
+        val pkg = observation.decision.packageName ?: return
+        if (pkg !in adapters || pkg !in ForegroundApp.overlayPackages) return
+        stableChatAllowed = true
+        foregroundAllowed = false
+        val hit = currentChatRoot(pkg)
+        allowedPackage = pkg
+        foregroundAllowed = true
+        firstForegroundEnablePending = false
+        overlay?.setForegroundAllowed(true)
+        activePkg = pkg
+        // Reconnect restores only the bubble; opening the panel is a user action.
+        overlay?.showBubbleOnly()
+        hit?.let { maybeCapture(it.root) }
+    }
+
+    /** Resolve a real event or reconnect snapshot through the shared tracker. */
+    private fun observeForegroundEvent(event: AccessibilityEvent?): ForegroundObservation? {
+        val tracker = foregroundTracker ?: return null
+        val layers = accessibilityWindowLayers()
+        val eventPkg = event?.packageName?.toString()?.trim()?.ifEmpty { null }
+        val eventWindowId = event?.let { runCatching { it.windowId }.getOrNull() }
+        val decision = trackForegroundEvent(
+            tracker = tracker,
+            ownPackage = packageName,
+            eventPackage = eventPkg,
+            eventWindowId = eventWindowId,
+            windows = layers,
+            previousOverlayAllowed = foregroundAllowed
+        )
+        val ownActivity = ownActivityEvent(event, layers)
+        val eventIsUnrelatedApplication = isForeignWindowStateEvent(
+            event?.eventType ?: -1, eventPkg, packageName)
+        if (eventIsUnrelatedApplication) {
+            android.util.Log.i(TAG, "foreground foreign window-event pkg=$eventPkg")
+        }
+        // The layered activity tree may not expose any root, in which case the
+        // fallback picks the previously stable chat. A WINDOW_STATE_CHANGED from
+        // a different application package is definitive navigation and must win.
+        val corrected = if (!ownActivity && eventIsUnrelatedApplication &&
+            decision.decision.overlayEffect != ForegroundApp.OverlayEffect.HIDE) {
+            tracker.observe(ForegroundApp.Observation(eventPkg, ForegroundApp.WindowRole.Application))
+        } else {
+            decision.decision
+        }
+        val allowed = if (corrected.overlayEffect == ForegroundApp.OverlayEffect.PRESERVE) {
+            foregroundAllowed
+        } else {
+            corrected.overlayAllowed
+        }
+        return ForegroundObservation(
+            ForegroundDecision(corrected, allowed, eventPkg ?: decision.packageName),
+            ownActivity
+        )
+    }
+
+    /** A real own Activity (settings/permission/capture) must hide, unlike our overlay. */
+    private fun ownActivityEvent(
+        event: AccessibilityEvent?,
+        layers: List<ForegroundWindowLayer>
+    ): Boolean {
+        if (event == null || event.packageName?.toString() != packageName) return false
+        val eventWindowId = runCatching { event.windowId }.getOrNull() ?: return true
+        return layers.firstOrNull { it.id == eventWindowId }
+            ?.type == ForegroundLayerType.APPLICATION
+    }
+
+    /** Translate actual window types; only our own accessibility window preserves. */
+    private fun accessibilityWindowLayers(): List<ForegroundWindowLayer> =
+        runCatching { windows }.getOrNull().orEmpty().mapNotNull { window ->
+            val root = runCatching { window.root }.getOrNull() ?: return@mapNotNull null
+            val pkg = root.packageName?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                ?: return@mapNotNull null
+            val type = when (runCatching { window.type }.getOrDefault(-1)) {
+                AccessibilityWindowInfo.TYPE_APPLICATION -> ForegroundLayerType.APPLICATION
+                AccessibilityWindowInfo.TYPE_INPUT_METHOD -> ForegroundLayerType.INPUT_METHOD
+                AccessibilityWindowInfo.TYPE_SYSTEM -> ForegroundLayerType.SYSTEM_OVERLAY
+                AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY -> ForegroundLayerType.ACCESSIBILITY_OVERLAY
+                else -> ForegroundLayerType.SYSTEM_OVERLAY
             }
+            ForegroundWindowLayer(
+                id = runCatching { window.id }.getOrDefault(-1),
+                packageName = pkg,
+                type = type,
+                active = runCatching { window.isActive }.getOrDefault(false)
+            )
         }
 
-        when (type) {
-            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
-            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
-            AccessibilityEvent.TYPE_VIEW_SCROLLED -> maybeCapture()
+    /**
+     * Tracker preserves a chat under the keyboard or a notification. If the
+     * same event belongs to a real own Activity, however, the user navigated
+     * out of the chat and both surfaces must hide.
+     */
+    private fun applyForeignForeground(
+        observation: ForegroundObservation,
+        cancelWork: Boolean
+    ) {
+        val pkg = observation.decision.packageName.orEmpty()
+        foregroundPkg = pkg
+        // A different application package is a definitive navigation away from
+        // WeChat/QQ. Record a short hold so a late, queued WeChat content event
+        // cannot re-show the bubble over the newly launched foreign app.
+        if (pkg.isNotBlank() && pkg !in ForegroundApp.overlayPackages &&
+            pkg != packageName) {
+            foreignForegroundHoldUntil = SystemClock.uptimeMillis() + FOREIGN_HOLD_MS
         }
+        if (cancelWork || observation.decision.decision.cancelWork || observation.ownActivity) {
+            this.cancelWork("foreign-app:$pkg")
+        }
+        if (pkg.isNotBlank()) android.util.Log.i(TAG, "foreign-visible pkg=$pkg")
+        allowedPackage = ""
+        foregroundAllowed = false
+        stableChatAllowed = false
+        overlay?.setForegroundAllowed(false)
+    }
+
+    private fun applyForeground(allowed: Boolean) {
+        foregroundAllowed = allowed && prefs.enabled &&
+            allowedPackage in adapters && allowedPackage in ForegroundApp.overlayPackages
+        overlay?.setForegroundAllowed(foregroundAllowed)
     }
 
     private fun maybeCapture() {
-        if (!session.current.isActive() || session.reviewPending) return
-        val root = rootInActiveWindow ?: return
+        maybeCapture(null)
+    }
+
+    private fun maybeCapture(rootOverride: AccessibilityNodeInfo?) {
+        if (!foregroundAllowed || !session.current.isActive() || session.reviewPending) return
+        val root = rootOverride ?: currentChatRoot()?.root ?: return
         val pkg = root.packageName?.toString()
         // NOTE: there used to be an early return here whenever the live title was
         // unreadable (always true for WeChat) and a confirmed name existed. It was
@@ -397,31 +1181,27 @@ open class ChatCaptureService : AccessibilityService() {
             // back only when the user taps the bubble.
             overlay?.collapse()
             overlay?.resetForNewConversation()
-        } else if (currentSnapshot == null) {
+        } else {
+            // A first snapshot or new content in the same conversation still
+            // identifies the package that may own the floating surfaces.
             activePkg = pkg
-            currentSnapshot = snapshot
+            if (currentSnapshot == null) currentSnapshot = snapshot
         }
-        updateBindingSummary(snapshot, pkg.orEmpty())
-        if (pkg == WECHAT_PACKAGE && snapshot.messages.isEmpty()) {
-            overlay?.showIdle(snapshot.title ?: manualWindowTitle)
-            return // Screenshot permission is user initiated, never prompted by background events.
-        }
-        // In a chat window but the tree holds no text (Feishu draws its bodies,
-        // WeChat hides them when the disguise fails) → screenshot + OCR, subject
-        // to ScreenCapture's own >=1s throttle and failure backoff.
+        val showing = overlay?.isShowing() == true
         if (snapshot.messages.isEmpty()) {
+            // Gate BEFORE the screenshot and before binding/storage lookups. Feishu's
+            // tree is empty on every content-changed event, so repeated chrome updates
+            // must not become repeated disk reads or screenshots.
+            val sig = ocrSignature(pkg.orEmpty(), snapshot.title, snapshot.bubbleRects)
+            if (sig == lastOcrSignature && showing) return
+            lastOcrSignature = sig
+            updateBindingSummary(snapshot, pkg.orEmpty())
+            if (pkg == WECHAT_PACKAGE) {
+                overlay?.showIdle(snapshot.title ?: manualWindowTitle)
+                return // Screenshot permission is user initiated, never prompted by background events.
+            }
             if (prefs.ocrFallback) {
-                // Gate BEFORE the shot, not after the OCR. Feishu's tree is empty
-                // on every content-changed event, and a successful shot resets the
-                // failure backoff — so without this the caret blinking or an
-                // "online" badge flipping keeps a screenshot going out every
-                // second forever. The picture can only differ if the bubbles moved
-                // or the conversation changed, and that is exactly what the
-                // signature measures.
-                val sig = ocrSignature(pkg ?: "", snapshot.title, snapshot.bubbleRects)
-                if (sig == lastOcrSignature && overlay?.isShowing() == true) return
-                lastOcrSignature = sig
-                ocrCapture(snapshot, snapshot.bubbleRects, pkg ?: "", manual = false)
+                ocrCapture(snapshot, snapshot.bubbleRects, pkg.orEmpty(), manual = false)
             }
             return
         }
@@ -431,8 +1211,9 @@ open class ChatCaptureService : AccessibilityService() {
         if (pkg != activePkg) { activePkg = pkg; lastSignature = "" }
 
         val sig = snapshot.signature()
-        val showing = overlay?.isShowing() == true
-        // Same content and the bubble is already up → nothing to do.
+        // Same content and the bubble is already up → nothing to do. This check is
+        // deliberately before binding / history lookups: those hit JSON storage and
+        // used to run on every caret blink even when the snapshot had not changed.
         if (sig == lastSignature && showing) return
         // Same content but the bubble is gone (killed by MIUI, or we left and came
         // back) → just put the bubble back, do NOT re-analyze (saves tokens/time).
@@ -442,9 +1223,7 @@ open class ChatCaptureService : AccessibilityService() {
         // cancelWork() clears it, and for a window whose own title is unreadable
         // (WeChat) that name is the only thing resolving the binding — dropping it
         // on every new message or scroll is what made the panel report "未绑定对象".
-        val rememberedTitle = manualWindowTitle
-            ?: snapshot.title?.takeUnless { isTransientTitle(it) }
-            ?: boundContact(snapshot.title, pkg.orEmpty())?.title
+        val rememberedTitle = ConversationBindingKey.resolve(snapshot.title, manualWindowTitle)
         cancelWork()
         activePkg = pkg
         manualWindowTitle = rememberedTitle
@@ -468,6 +1247,89 @@ open class ChatCaptureService : AccessibilityService() {
         main.postDelayed(debounce, 800) // debounce bursts of content-changed events
     }
 
+    private data class ChatRootHit(
+        val pkg: String,
+        val root: AccessibilityNodeInfo
+    )
+
+
+    /**
+     * rootInActiveWindow points at our TYPE_APPLICATION_OVERLAY window while the
+     * panel owns focus. The underlying chat remains an interactive application
+     * window, so prefer a non-own, supported application root from windows().
+     */
+    private fun currentChatRoot(expectedPackage: String? = null): ChatRootHit? {
+        val preferred = expectedPackage?.takeUnless { it.isBlank() || it == packageName }
+            ?: foregroundPkg?.takeUnless { it.isBlank() || it == packageName }
+            ?: activePkg?.takeUnless { it.isBlank() || it == packageName }
+
+        val direct = rootInActiveWindow
+        val directPkg = direct?.packageName?.toString()
+        if (direct != null && !directPkg.isNullOrBlank() && directPkg != packageName &&
+            (expectedPackage.isNullOrBlank() || directPkg == expectedPackage) &&
+            (!expectedPackage.isNullOrBlank() || directPkg in adapters || directPkg == preferred)) {
+            return ChatRootHit(directPkg, direct)
+        }
+
+        data class WindowRoot(
+            val candidate: ChatWindowCandidate,
+            val root: AccessibilityNodeInfo
+        )
+
+        val windowRoots = ArrayList<WindowRoot>()
+        val allWindows = runCatching { windows }.getOrNull().orEmpty()
+        allWindows.forEachIndexed { index, window ->
+            val type = runCatching { window.type }.getOrDefault(-1)
+            val windowPkg = runCatching { window.root?.packageName?.toString() }.getOrNull()
+            val bounds = Rect().also { runCatching { window.getBoundsInScreen(it) } }
+            val candidate = ChatWindowCandidate(
+                index = index,
+                packageName = windowPkg.orEmpty(),
+                isApplicationWindow = type == AccessibilityWindowInfo.TYPE_APPLICATION,
+                isActive = runCatching { window.isActive }.getOrDefault(false),
+                area = bounds.width().toLong().coerceAtLeast(0) *
+                    bounds.height().toLong().coerceAtLeast(0)
+            )
+            val root = runCatching { window.root }.getOrNull()
+            if (root == null || candidate.packageName.isBlank() || candidate.packageName == packageName) {
+                runCatching { root?.recycle() }
+            } else {
+                windowRoots += WindowRoot(candidate, root)
+            }
+        }
+
+        val selectable = if (expectedPackage.isNullOrBlank()) windowRoots else {
+            val exact = windowRoots.filter { it.candidate.packageName == expectedPackage }
+            // Some synthetic/test accessibility trees expose the application
+            // window while rootInActiveWindow temporarily has no root. The
+            // window list is still authoritative for the package; retain it as
+            // a package hit so the caller can retry extraction without waiting
+            // for an unrelated WINDOW_STATE_CHANGED.
+            if (exact.isEmpty()) {
+                windowRoots.clear()
+                emptyList()
+            } else {
+                exact
+            }
+        }
+        val selected = selectChatWindowCandidate(
+            selectable.map { it.candidate },
+            preferred,
+            packageName,
+            adapters.keys
+        )
+        windowRoots.forEach { source ->
+            if (source.candidate.index != selected?.index) runCatching { source.root.recycle() }
+        }
+        val hit = windowRoots.firstOrNull { it.candidate.index == selected?.index }
+            ?: run {
+                Log.i(TAG, "chat-root unavailable expected=${expectedPackage.orEmpty()} " +
+                    "preferred=${preferred.orEmpty()} candidates=${windowRoots.size}")
+                return null
+            }
+        return ChatRootHit(hit.candidate.packageName, hit.root)
+    }
+
     /** A placeholder title an app shows only for a moment (e.g. X's "连接中…"
      *  right after opening a DM thread) — never a real conversation title.
      *  Blank/null counts too, so a caller can always fall back the same way. */
@@ -485,20 +1347,25 @@ open class ChatCaptureService : AccessibilityService() {
     /** Invalidate every callback before clearing UI state or starting another round. */
     private fun cancelWork(reason: String = "unspecified") {
         CrashLogger.diag(this, "service cancelWork reason=$reason")
+        cancelOverlayCoach()
         backfillActive = false
         backfillToken = null
+        backfillPkg = null
         stopProjectionSession()
         overlay?.setPanelTouchPassthrough(false)
         session.reset()
         externalCapturePending = false
+        reviewCommitPending = false
         waitingExternalBitmap?.recycle(); waitingExternalBitmap = null
         manualWindowTitle = null
         CaptureHandoff.cancel()
         overlay?.setHiddenForShot(false)
         stopService(Intent(this, com.jev.probe.capture.ocr.ProjectionCaptureService::class.java))
         main.removeCallbacksAndMessages(null)
+        accessibilityScanScheduled = false
         pendingSnapshot = null
         currentSnapshot = null
+        lastReviewedSnapshot = null
         activePkg = null
         lastSignature = ""
         lastOcrSignature = ""
@@ -507,6 +1374,28 @@ open class ChatCaptureService : AccessibilityService() {
         lastAnalyzedSnapshot = null
         lastContext = null
         overlay?.resetForNewConversation()
+    }
+
+    /** Stop a fill started before a conversation or capture round was replaced. */
+    private fun cancelFill() {
+        val token = synchronized(fillTokenLock) {
+            val current = fillToken
+            fillToken = null
+            current
+        }
+        token?.cancel()
+    }
+
+    /** Cancel this analysis while keeping the reviewed conversation available. */
+    private fun cancelReplyAnalysis() {
+        session.reset()
+        reviewCommitPending = false
+        main.removeCallbacks(debounce)
+        main.removeCallbacks(captureAfterAccessibilityBurst)
+        pendingSnapshot = null
+        overlay?.finishReview()
+        overlay?.showIdle(currentSnapshot?.title ?: manualWindowTitle)
+        overlay?.toast("已取消本轮分析")
     }
 
     /**
@@ -549,17 +1438,164 @@ open class ChatCaptureService : AccessibilityService() {
      * The contact bound to this conversation, or null when it is not bound yet.
      *
      * A readable title identifies the conversation by itself. When the title is
-     * unreadable (WeChat and other self-drawn windows) the confirmed name stands
-     * in for it — but that name only lived in memory, so after the service
-     * restarted the key could not be rebuilt and the user was asked to bind the
-     * same chat again forever. In that situation, if this app has exactly ONE
-     * binding, it is unambiguous and is reused. With two or more opaque bindings
-     * in the same app we cannot tell them apart and the user must confirm.
+     * unreadable (WeChat and other self-drawn windows) only a name the user has
+     * confirmed for this capture round may stand in for it. A restart or a new
+     * opaque window has no such proof and must ask the user to select an object.
      */
     private fun boundContact(title: String?, pkg: String): ConversationBinding? {
         val resolved = resolveBoundContact(title, pkg)
         if (resolved != null) learnFromResolvedBinding(pkg, resolved, title)
         return resolved
+    }
+
+    /** OPEN/END prompt, load and render entirely in the non-modal overlay. */
+    private fun startOverlayCoach(task: CoachTask, turn: OverlayCoachTurn) {
+        cancelOverlayCoach()
+        val readinessError = overlayCoachReadinessError(task)
+        if (readinessError != null) {
+            overlay?.showCoachFailure(task, turn.goal, readinessError)
+            return
+        }
+        if (session.reviewPending || session.analyzing) {
+            overlay?.showCoachFailure(task, turn.goal,
+                "请先完成当前原文核对或分析，再开始这一轮。")
+            return
+        }
+        val pkg = activePkg ?: foregroundPkg ?: rootInActiveWindow?.packageName?.toString().orEmpty()
+        val currentAtStart = currentSnapshot
+        val reviewed = reviewedOverlayCoachSnapshot(currentAtStart, lastReviewedSnapshot, pkg)
+        val selectedSnapshot = reviewed.takeIf { turn.includeReviewedChat }
+        val fillTarget = overlayCoachFillTarget(currentAtStart, manualWindowTitle, pkg)
+        main.removeCallbacks(debounce)
+        main.removeCallbacks(captureAfterAccessibilityBurst)
+        pendingSnapshot = null
+
+        val sessionToken = session.current
+        val runId = Any()
+        val token = WorkToken { session.isCurrent(sessionToken) && overlayCoachRunId === runId }
+        overlayCoachRunId = runId
+        overlayCoachToken = token
+        overlayCoachAction = task
+        overlayCoachGoal = turn.goal
+        overlayCoachSnapshot = selectedSnapshot
+        overlayCoachPkg = pkg
+        coachRunGate = coachRunGate.begin(runId)
+
+        val future = FutureTask<Unit> {
+            try {
+                val binding = currentAtStart?.let { boundContact(it.title, pkg) }
+                    ?: reviewed?.let { boundContact(it.title, pkg) }
+                val request = buildOverlayCoachRequest(
+                    task = task,
+                    turn = turn,
+                    reviewedSnapshot = selectedSnapshot,
+                    contactId = binding?.contactId,
+                    relationship = prefs.relationship
+                )
+                if (request == null) {
+                    postOverlayCoachFailure(task, turn.goal, "这个动作不属于悬浮窗快捷流程。", runId, token)
+                    return@FutureTask
+                }
+                token.checkActive()
+                val response = try {
+                    WorkScope.run(token) { coachOrchestrator.submit(request, token) }
+                } catch (_: CancellationException) {
+                    null
+                } catch (e: Exception) {
+                    CoachResponse("军师任务暂不可用。你的输入已保留，可以重试。",
+                        error = e.message ?: e.javaClass.simpleName)
+                }
+                if (response != null) main.post {
+                    if (!coachRunGate.accepts(runId, token.isActive()) ||
+                        overlayCoachRunId !== runId || overlayCoachToken !== token) return@post
+                    overlayCoachToken = null
+                    overlayCoachRunId = null
+                    val fill = fillTarget?.let { snap ->
+                        { text: String -> fillOverlayCoachCandidate(text, snap, pkg) }
+                    }
+                    overlay?.showCoachResponse(task, turn.goal, response, fill)
+                }
+            } catch (_: CancellationException) {
+                // A close, cancel or conversation switch invalidated this run.
+            } catch (e: Exception) {
+                postOverlayCoachFailure(task, turn.goal,
+                    e.message ?: "军师任务暂不可用，请重试。", runId, token)
+            }
+        }
+        val detach = token.onCancel { future.cancel(true) }
+        try {
+            worker.execute { try { future.run() } finally { detach() } }
+        } catch (_: RejectedExecutionException) {
+            detach()
+            future.cancel(true)
+            postOverlayCoachFailure(task, turn.goal, "军师任务没有启动，请重试。", runId, token)
+        }
+    }
+
+    private fun postOverlayCoachFailure(
+        task: CoachTask,
+        goal: String,
+        message: String,
+        runId: Any,
+        token: WorkToken
+    ) {
+        main.post {
+            if (!coachRunGate.accepts(runId, token.isActive()) ||
+                overlayCoachRunId !== runId || overlayCoachToken !== token) return@post
+            overlayCoachToken = null
+            overlayCoachRunId = null
+            overlay?.showCoachFailure(task, goal, message)
+        }
+    }
+
+    private fun overlayCoachReadinessError(task: CoachTask): String? {
+        val judge = prefs.judgeRoute()
+        if (judge == null || !judge.ready) {
+            return "请先在设置中配置判断模型和所属服务密钥。"
+        }
+        val route = prefs.featureRoute(task)
+        if (route == null || !route.ready) {
+            val label = when (task) {
+                CoachTask.REPLY -> "帮我回复"
+                CoachTask.OPEN -> "发起聊天"
+                CoachTask.END -> "暂时离开会话"
+                CoachTask.CONSULT -> "问军师"
+            }
+            return "请先在设置中配置“$label”使用的聊天模型和密钥。"
+        }
+        return null
+    }
+
+    private fun cancelOverlayCoach(refreshMenu: Boolean = false) {
+        val token = overlayCoachToken
+        coachRunGate = coachRunGate.cancel()
+        overlayCoachToken = null
+        overlayCoachRunId = null
+        overlayCoachAction = null
+        overlayCoachGoal = ""
+        overlayCoachSnapshot = null
+        overlayCoachPkg = ""
+        token?.cancel()
+        if (refreshMenu && token != null) {
+            overlay?.showCoachMenu(currentSnapshot?.title ?: manualWindowTitle, resetContext = false)
+        }
+    }
+
+    private fun fillOverlayCoachCandidate(text: String, snapshot: ChatSnapshot?, pkg: String) {
+        Log.i(TAG, "fill target available=${snapshot != null} pkg=$pkg " +
+            "titleLen=${snapshot?.title?.length ?: -1}")
+        if (snapshot == null || pkg.isBlank() || !fillLifecycle.isActive()) {
+            copyToClipboard(text)
+            overlay?.toast("当前会话或输入框未确认；已复制，请手动粘贴")
+            return
+        }
+        fillInput(text, snapshot, pkg)
+    }
+
+    private fun fillReplyCandidate(text: String, frozenTarget: ChatSnapshot?, pkg: String) {
+        Log.i(TAG, "reply fill frozen=${frozenTarget != null} pkg=$pkg " +
+            "titleLen=${frozenTarget?.title?.length ?: -1}")
+        fillOverlayCoachCandidate(text, frozenTarget, pkg)
     }
 
     /**
@@ -635,15 +1671,12 @@ open class ChatCaptureService : AccessibilityService() {
             }
         }
 
-        // The readable title is not one we have a binding for. That does NOT mean
-        // the window is unbound: WeChat's title can differ from the stored one
-        // (the user renamed the contact after binding, or the app renders a prefix
-        // we did not see then). Reuse the name already confirmed for THIS window
-        // earlier in the session before falling back to the message fingerprint,
-        // which stops matching as soon as the visible messages scroll past the
-        // few lines recorded at bind time.
+        // A missing title may reuse the name the user explicitly confirmed for
+        // this capture round. A readable title that differs must never fall back
+        // to that older name: doing so would carry the previous object into a
+        // renamed or newly opened conversation.
         val remembered = manualWindowTitle?.trim()
-        if (!remembered.isNullOrBlank() && remembered != key) {
+        if (ConversationBindingKey.mayUseConfirmedFallback(title, remembered) && remembered != key) {
             store.binding(remembered, pkg)?.let {
                 Log.i(TAG, "bind lookup pkg=$pkg hit=byRememberedTitle")
                 CrashLogger.diag(this, "bindLookup hit=byRememberedTitle")
@@ -652,36 +1685,21 @@ open class ChatCaptureService : AccessibilityService() {
             }
         }
 
-        // Title unreadable: identify the conversation by the messages on screen.
+        // A hidden or conflicting title is not proof of a person. Message overlap
+        // may help a later UI suggest candidates, but it must never silently bind
+        // history here: generic lines and shared history are not unique ownership.
         val onScreen = currentSnapshot?.messages?.map { it.text }.orEmpty()
-        ConversationFingerprints.match(store.bindingsForApp(pkg), pkg, onScreen)?.let {
-            manualWindowTitle = it.title
-            Log.i(TAG, "bind lookup pkg=$pkg hit=byFingerprint")
-            CrashLogger.diag(this, "bindLookup hit=byFingerprint")
-            rememberTitleAlias(pkg, it, title)
-            return it
-        }
-        // Last resort: a single binding in this app is unambiguous.
-        // Still unidentified. The stored history is far larger than the short
-        // fingerprint, so it survives both scrolling and the chat moving on —
-        // this is what re-identifies a window whose title the app hides.
-        store.matchBindingByStoredHistory(pkg, onScreen)?.let {
-            manualWindowTitle = it.title
-            Log.i(TAG, "bind lookup pkg=$pkg hit=byStoredHistory")
-            CrashLogger.diag(this, "bindLookup hit=byStoredHistory")
-            return it
-        }
-
         val rows = store.bindings().filter { it.app == pkg }
-        val only = rows.singleOrNull()
-        if (only != null) manualWindowTitle = only.title
         Log.i(TAG, "bind lookup pkg=$pkg titleLen=${title?.length ?: -1} " +
-            "keyLen=${key?.length ?: -1} appRows=${rows.size} fallbackHit=${only != null}")
+            "keyLen=${key?.length ?: -1} appRows=${rows.size}")
         // Structure only: lengths and counts, never the title or message text.
         CrashLogger.diag(this, "bindLookup MISS pkg=$pkg titleLen=${title?.length ?: -1} " +
             "keyLen=${key?.length ?: -1} manualTitle=${!manualWindowTitle.isNullOrBlank()} " +
             "onScreen=${onScreen.size} appRows=${rows.size} totalBindings=${store.bindings().size}")
-        return only
+        // A package with one saved binding is not proof that this opaque window
+        // is that conversation. The user must select or confirm the object when
+        // WeChat/QQ hides the title.
+        return null
     }
 
     /**
@@ -721,56 +1739,121 @@ open class ChatCaptureService : AccessibilityService() {
         overlay?.setBindingSummary(summary)
     }
 
-    private fun showBinding(afterSave: (() -> Unit)? = null) {
-        val pkg = activePkg ?: foregroundPkg ?: rootInActiveWindow?.packageName?.toString().orEmpty()
-        if (pkg.isBlank() || pkg == packageName) { overlay?.toast("请先进入聊天窗口"); return }
-        val snapshot = currentSnapshot ?: ChatSnapshot(null, emptyList())
-        if (!prefs.isAllowed(snapshot.title)) { overlay?.showError("此会话不在白名单内"); return }
-        val title = snapshot.title?.takeUnless { isTransientTitle(it) }.orEmpty()
+    private fun showBinding(afterSave: (() -> Unit)? = null, attempt: Int = 0) {
+        val seededSnapshot = currentSnapshot ?: ChatSnapshot(null, emptyList())
+        val expectedPkg = activePkg?.takeIf {
+            it in adapters && it in ForegroundApp.overlayPackages && it == allowedPackage
+        }
+            ?: foregroundPkg?.takeUnless { it.isBlank() || it == packageName }
+            ?: ""
+        // Our focusable overlay is often rootInActiveWindow here. Select the
+        // underlying application window from windows() instead; if it is not
+        // available yet, wait briefly rather than destroying the capture round.
+        val expectedHit = expectedPkg.takeIf { it.isNotBlank() }?.let { currentChatRoot(it) }
+        val liveHit = expectedHit ?: currentChatRoot()
+        val pkg = expectedPkg.ifBlank { liveHit?.pkg.orEmpty() }
+        if (pkg.isBlank() || pkg == packageName) {
+            overlay?.showError("请先打开微信或 QQ 的一对一聊天，再点「绑定对象」重试。")
+            return
+        }
+        val liveSnapshot = liveHit?.takeIf { it.pkg == pkg }?.let {
+            adapters[pkg]?.extract(it.root, resources)
+        }
+        when (classifyBindingChatFrame(
+            expectedPackage = pkg,
+            expectedTitle = seededSnapshot.title,
+            livePackage = liveHit?.pkg,
+            liveSnapshot = liveSnapshot,
+            liveRootFound = liveHit != null,
+            expectedSnapshot = seededSnapshot
+        )) {
+            BindingChatFrame.WAIT_FOR_CHAT -> {
+                if (attempt < BINDING_FOCUS_RETRIES) {
+                    main.postDelayed({ showBinding(afterSave, attempt + 1) }, BINDING_FOCUS_RETRY_MS)
+                } else {
+                    overlay?.showError("暂时找不到聊天窗口，未保存绑定。请回到目标一对一聊天后再点「绑定对象」重试。")
+                }
+                return
+            }
+            BindingChatFrame.CHAT_CHANGED -> {
+                overlay?.showError("聊天窗口已切换，绑定未保存。请回到目标一对一聊天后重新绑定。")
+                return
+            }
+            BindingChatFrame.GROUP_CHAT -> {
+                overlay?.showError("暂不支持群聊绑定；请打开一对一聊天后重试。")
+                return
+            }
+            BindingChatFrame.READY -> Unit
+        }
+        // If the adapter briefly returned no text, the classified snapshot is a
+        // fallback. It must never make a one-time read look like a vanished chat.
+        val conversation = liveSnapshot ?: seededSnapshot
+
+        // For a readable app, only the freshly extracted title may prefill the
+        // binding form. A title hidden by WeChat/QQ deliberately leaves it blank:
+        // the user must choose an existing object or enter the confirmed name.
+        val title = conversation.title?.takeUnless { isTransientTitle(it) }.orEmpty()
+        if (!prefs.isAllowed(title)) { overlay?.showError("此会话不在白名单内"); return }
+        val snapshot = conversation.copy(title = title.ifBlank { conversation.title })
         val store = KbStore.get(this)
-        val visible = rootInActiveWindow
-        val liveBefore = visible?.let { adapters[pkg]?.extract(it, resources) }
-        if (visible?.packageName?.toString() != pkg || liveBefore?.isGroup == true ||
-            (title.isNotBlank() && !isTransientTitle(liveBefore?.title) && liveBefore?.title != title)) {
-            cancelWork(); overlay?.showError("当前会话无法确认，请重新识别"); return
+        val bound = title.takeIf { it.isNotBlank() }?.let { boundContact(it, pkg) }
+        val selectedContactId = bindingSelectedContactId(title, bound?.contactId)
+        val token = session.beginReview() ?: run {
+            overlay?.showError("当前正在分析或核对，请先完成或取消当前操作，再绑定对象。")
+            return
         }
-        val bound = boundContact(title, pkg)
-        // Adopt the bound name as this window's key for the current session, so
-        // repeated reads of a title-less window keep resolving to the same object.
-        if (title.isBlank()) {
-            bound?.let { manualWindowTitle = it.title }
-        }
-        val token = session.beginReview() ?: return
         /**
          * Run [action] after the editor has released focus.
          *
-         * This deliberately does NOT require the chat app to become the active
-         * window again: the binding panel is focusable and the IME may hold focus,
-         * which previously timed out and was misread as "conversation changed",
-         * so the binding was never written and the user was asked to bind again.
-         * The chat window is verified only as a safety check when it IS visible.
+         * The chat app does not need to become rootInActiveWindow again because
+         * our focusable panel and the IME can own focus. It must, however, still
+         * exist as a non-own application window and match the conversation that
+         * opened this binding round.
          */
         fun done(action: () -> Unit) {
             fun waitForChat(attempt: Int) {
                 if (!session.isCurrent(token)) return
-                val root = rootInActiveWindow
-                val actualPkg = root?.packageName?.toString()
-                if (actualPkg == packageName && attempt < 20) {
-                    // Our overlay still owns focus; give it a moment to hand back.
-                    main.postDelayed({ waitForChat(attempt + 1) }, 50); return
+                val hit = currentChatRoot(pkg)
+                val current = currentSnapshot ?: snapshot
+                val live = hit?.takeIf { it.pkg == pkg }?.let {
+                    adapters[pkg]?.extract(it.root, resources) ?: current
+                } ?: current
+                val state = classifyBindingChatFrame(
+                    expectedPackage = pkg,
+                    expectedTitle = title,
+                    livePackage = hit?.pkg,
+                    liveSnapshot = live,
+                    liveRootFound = hit != null,
+                    expectedSnapshot = snapshot
+                )
+                when (state) {
+                    BindingChatFrame.WAIT_FOR_CHAT -> {
+                        if (attempt < BINDING_FOCUS_RETRIES) {
+                            main.postDelayed({ waitForChat(attempt + 1) }, BINDING_FOCUS_RETRY_MS)
+                        } else if (session.isCurrent(token)) {
+                            session.confirmReview(token)
+                            overlay?.showError("暂时找不到聊天窗口，绑定未保存。请回到目标一对一聊天后重试。")
+                        }
+                        return
+                    }
+                    BindingChatFrame.CHAT_CHANGED -> {
+                        if (session.isCurrent(token)) session.confirmReview(token)
+                        overlay?.showError("聊天窗口已切换，绑定未保存。请回到原一对一聊天后重试。")
+                        return
+                    }
+                    BindingChatFrame.GROUP_CHAT -> {
+                        if (session.isCurrent(token)) session.confirmReview(token)
+                        overlay?.showError("暂不支持群聊绑定；绑定未保存。")
+                        return
+                    }
+                    BindingChatFrame.READY -> Unit
                 }
-                val live = root?.takeIf { actualPkg == pkg }?.let { adapters[pkg]?.extract(it, resources) }
-                if (actualPkg == pkg && (live?.isGroup == true ||
-                        (!live?.title.isNullOrBlank() && title.isNotBlank() && live?.title != title))) {
-                    cancelWork(); overlay?.showError("会话已切换，请重新选择对象"); return
-                }
-                session.confirmReview(token)
-                action()
+                if (session.confirmReview(token)) action()
             }
             waitForChat(0)
         }
         fun idle() { updateBindingSummary(currentSnapshot ?: snapshot, pkg); overlay?.showIdle(currentSnapshot?.title) }
-        overlay?.showBinding(title, store.contacts(), bound?.contactId, bound?.remember == true && prefs.contextEnabled,
+        overlay?.showBinding(title, store.contacts(), selectedContactId, bound?.remember == true && prefs.contextEnabled,
             onSave = { id, name, remember -> done {
                 val identityTitle = title.ifBlank { name }
                 if (identityTitle.isBlank()) { overlay?.showError("请填写当前会话称呼"); return@done }
@@ -805,7 +1888,12 @@ open class ChatCaptureService : AccessibilityService() {
                 lastContext = null; lastAnalysis = null; lastAnalyzedSnapshot = null
                 overlay?.resetForNewConversation(); idle()
             } },
-            onCancel = { done { overlay?.resetForNewConversation(); idle() } })
+            onCancel = {
+                if (session.confirmReview(token)) {
+                    overlay?.resetForNewConversation()
+                    idle()
+                }
+            })
     }
 
     /**
@@ -815,46 +1903,166 @@ open class ChatCaptureService : AccessibilityService() {
      * came from; the picker stores it only for that package.
      */
     private fun startTitleCalibration() {
-        if (!session.current.isActive() || session.reviewPending) return
-        val root = rootInActiveWindow ?: return
-        val pkg = root.packageName?.toString().orEmpty()
-        if (pkg.isBlank() || pkg == packageName) {
-            overlay?.toast("请先进入微信或 QQ 的聊天窗口"); return
-        }
-        val token = session.current
-        val wasExpanded = true
+        val hit = currentChatRoot()
+        val blocker = titleCalibrationBlocker(
+            serviceActive = session.current.isActive(),
+            reviewPending = session.reviewPending,
+            analyzing = session.analyzing,
+            chatPackage = hit?.pkg
+        )
+        if (blocker != null) { overlay?.showError(blocker); return }
+        val pkg = hit?.pkg ?: return
+        val live = hit?.let { adapters[pkg]?.extract(it.root, resources) }
+            ?: run { overlay?.showError("当前不在可识别的一对一聊天窗口，请回到原会话后重试。"); return }
+        if (live.isGroup) { overlay?.showError("暂不支持群聊标题设置，请进入一对一聊天后重试。"); return }
+        val anchor = TitleCalibrationAnchor(pkg, live.title?.takeUnless { isTransientTitle(it) }, live.messages)
+        // Hiding the panel changes window focus. Calibration owns its own
+        // cancellable lifecycle bound to service enablement, not capture session.
+        val token = WorkToken(enabled = { !serviceDestroyed })
         overlay?.setHiddenForShot(true)
-        screenCapture.capture { res ->
-            if (!session.isCurrent(token)) {
-                if (res is ScreenCapture.Result.Ok) runCatching { res.bitmap.recycle() }
-                overlay?.setHiddenForShot(false)
-                return@capture
-            }
+        awaitTitleCalibrationChat(token, pkg, anchor, attempt = 0, then = { captureTitleCalibration(token, pkg, anchor) },
+            onGiveUp = { overlay?.showError("截图前暂时找不到原微信或 QQ 聊天窗口，标题区域未修改。请回到一对一会话后重试。") })
+    }
+
+    /** Screenshot targets must be a real WeChat/QQ application window, not our overlay. */
+    private fun awaitTitleCalibrationChat(
+        token: WorkToken,
+        pkg: String,
+        anchor: TitleCalibrationAnchor,
+        attempt: Int,
+        then: () -> Unit,
+        onGiveUp: () -> Unit
+    ) {
+        if (!token.isActive()) {
             overlay?.setHiddenForShot(false)
+            overlay?.showError("标题区域设置已取消，请重新点击「设置标题识别区域」重试。")
+            return
+        }
+        val hit = currentChatRoot(pkg)
+        val live = hit?.takeIf { it.pkg == pkg }?.let { adapters[pkg]?.extract(it.root, resources) }
+        val chatReady = live != null && anchor.stillDescribes(live, hit?.pkg)
+        if (!titleCalibrationWaitDone(attempt, TITLE_CAPTURE_RETRIES, chatReady)) {
+            main.postDelayed({
+                awaitTitleCalibrationChat(token, pkg, anchor, attempt + 1, then, onGiveUp)
+            }, TITLE_CAPTURE_RETRY_MS)
+            return
+        }
+        if (chatReady) {
+            then()
+        } else {
+            overlay?.setHiddenForShot(false)
+            onGiveUp()
+        }
+    }
+
+    /**
+     * Capture and verify one title-calibration screenshot. The overlay remains
+     * INVISIBLE for the capture; any failure restores it and keeps its content.
+     */
+    private fun captureTitleCalibration(
+        token: WorkToken,
+        pkg: String,
+        anchor: TitleCalibrationAnchor
+    ) {
+        captureChatScreenshot(pkg) { res ->
+            overlay?.setHiddenForShot(false)
+            val current = if (res is ScreenCapture.Result.Ok) currentChatRoot(pkg) else null
+            val currentSnap = current?.takeIf { it.pkg == pkg }?.let {
+                adapters[pkg]?.extract(it.root, resources)
+            }
+            val unchanged = current != null && currentSnap != null &&
+                anchor.stillDescribes(currentSnap, pkg)
             when (res) {
-                is ScreenCapture.Result.Failed -> overlay?.showError(res.humanMessage)
+                is ScreenCapture.Result.Failed -> overlay?.showError(
+                    "${res.humanMessage} 标题区域未修改，可回到微信或 QQ 后重试。")
                 is ScreenCapture.Result.Ok -> {
-                    com.jev.probe.calibrate.TitleCalibrationHandoff.put(res.bitmap, pkg)
-                    try {
-                        startActivity(Intent(this, com.jev.probe.calibrate.TitleCalibrationActivity::class.java)
-                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                    } catch (_: Exception) {
-                        com.jev.probe.calibrate.TitleCalibrationHandoff.clear()
-                        overlay?.showError("无法打开标题区域设置")
+                    if (!token.isActive()) {
+                        runCatching { res.bitmap.recycle() }
+                        overlay?.showError("标题区域截图已取消，请重新点击「设置标题识别区域」重试。")
+                    } else if (!unchanged) {
+                        runCatching { res.bitmap.recycle() }
+                        overlay?.showError("截图时聊天应用或会话已变化，标题区域未修改。请回到原一对一聊天后重试。")
+                    } else {
+                        launchTitleCalibrationActivity(token, anchor, res.bitmap, attempt = 0)
                     }
                 }
             }
         }
     }
 
+    /**
+     * Hand one already validated screenshot to the picker. Starting an Activity
+     * can transiently fail during a focus transition, but retries must NOT take
+     * another screenshot: the same bitmap is still owned by the one-shot slot.
+     */
+    private fun launchTitleCalibrationActivity(
+        token: WorkToken,
+        anchor: TitleCalibrationAnchor,
+        bitmap: Bitmap,
+        attempt: Int
+    ) {
+        if (!token.isActive()) {
+            if (!bitmap.isRecycled) bitmap.recycle()
+            overlay?.setHiddenForShot(false)
+            overlay?.showError("标题区域截图已取消，请重新点击「设置标题识别区域」重试。")
+            return
+        }
+        com.jev.probe.calibrate.TitleCalibrationHandoff.put(bitmap, anchor.packageName)
+        overlay?.setHiddenForShot(true)
+        val intent = Intent(this, com.jev.probe.calibrate.TitleCalibrationActivity::class.java)
+            .putExtra(com.jev.probe.calibrate.TitleCalibrationActivity.EXTRA_TARGET_PACKAGE,
+                anchor.packageName)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        try {
+            startActivity(intent)
+            CrashLogger.diag(this, "title-calibration activity started pkg=${anchor.packageName}")
+        } catch (error: Exception) {
+            CrashLogger.recordCaught(this, "title-calibration-launch", error)
+            if (attempt < TITLE_ACTIVITY_LAUNCH_RETRIES && token.isActive()) {
+                main.postDelayed({
+                    launchTitleCalibrationActivity(token, anchor, bitmap, attempt + 1)
+                }, TITLE_ACTIVITY_LAUNCH_RETRY_MS)
+            } else {
+                com.jev.probe.calibrate.TitleCalibrationHandoff.clear()
+                overlay?.setHiddenForShot(false)
+                overlay?.showError("无法打开标题区域设置，已重试。请回到微信或 QQ 后再次点击设置。")
+            }
+        }
+    }
+
+    /**
+     * Capture one screenshot, preferring the chat application window. A
+     * focusable overlay or IME is deliberately not the screenshot target.
+     */
+    private fun captureScreenshot(
+        pkg: String?,
+        onResult: (com.jev.probe.capture.ocr.ScreenCapture.Result) -> Unit
+    ) {
+        // Resolve the target exactly once. Calling the same overload here was
+        // an infinite recursion on the accessibility main thread and caused an
+        // Input dispatching ANR before ScreenCapture.capture was ever reached.
+        titleShotWindow = pkg?.let { currentChatRoot(it)?.root }
+        screenCapture.capture { result ->
+            titleShotWindow = null
+            onResult(result)
+        }
+    }
+
+    private fun captureChatScreenshot(
+        pkg: String,
+        onResult: (com.jev.probe.capture.ocr.ScreenCapture.Result) -> Unit
+    ) = captureScreenshot(pkg, onResult)
+
     private fun startExternalCapture(import: Boolean) {
         if (!session.current.isActive() || session.reviewPending || externalCapturePending) return
-        val root = rootInActiveWindow ?: return
-        val pkg = root.packageName?.toString().orEmpty()
+        // The menu tap focuses our own overlay. Resolve the chat window beneath it
+        // and keep only WeChat/QQ, exactly like binding and title calibration.
+        val hit = currentChatRoot()
+        val pkg = hit?.pkg.orEmpty()
         if (pkg != WECHAT_PACKAGE && pkg != "com.tencent.mobileqq") {
             overlay?.toast("请先进入微信或 QQ 的一对一聊天"); return
         }
-        val live = adapters[pkg]?.extract(root, resources)
+        val live = hit?.let { adapters[pkg]?.extract(it.root, resources) }
         if (live?.isGroup == true) { overlay?.showError("暂不支持群聊"); return }
         val title = live?.title?.takeUnless { isTransientTitle(it) }
         if (!prefs.isAllowed(title)) { overlay?.showError("此会话不在白名单内"); return }
@@ -865,9 +2073,10 @@ open class ChatCaptureService : AccessibilityService() {
         externalCapturePending = true
         overlay?.setHiddenForShot(true)
         val requestId = CaptureHandoff.begin(allowFrame = {
-            val active = rootInActiveWindow
-            val visible = active?.let { adapters[pkg]?.extract(it, resources) }
-            session.isCurrent(token) && active?.packageName?.toString() == pkg &&
+            val current = currentChatRoot(pkg)
+            val visible = current?.takeIf { it.pkg == pkg }
+                ?.let { adapters[pkg]?.extract(it.root, resources) }
+            session.isCurrent(token) && current?.pkg == pkg &&
                 visible?.isGroup != true && (title == null || visible?.title == title)
         }) { bitmap, error ->
             waitingExternalBitmap = bitmap
@@ -878,12 +2087,13 @@ open class ChatCaptureService : AccessibilityService() {
                     overlay?.setHiddenForShot(false)
                     overlay?.showError(error ?: "没有获得截图"); return
                 }
-                val active = rootInActiveWindow
-                val actual = active?.packageName?.toString()
+                val current = currentChatRoot(pkg)
+                val actual = current?.pkg
                 if (actual != pkg && attempt < 40) {
                     main.postDelayed({ resume(attempt + 1) }, 100); return
                 }
-                val fresh = active?.let { adapters[pkg]?.extract(it, resources) }
+                val fresh = current?.takeIf { it.pkg == pkg }
+                    ?.let { adapters[pkg]?.extract(it.root, resources) }
                 if (actual != pkg || fresh?.isGroup == true ||
                     (title != null && fresh?.title != title)) {
                     bitmap.recycle(); cancelWork(); overlay?.setHiddenForShot(false)
@@ -899,9 +2109,10 @@ open class ChatCaptureService : AccessibilityService() {
                     if (!session.isCurrent(token)) return@recognize
                     externalCapturePending = false
                     overlay?.setHiddenForShot(false)
-                    val now = rootInActiveWindow
-                    val nowSnapshot = now?.let { adapters[pkg]?.extract(it, resources) }
-                    if (now?.packageName?.toString() != pkg || nowSnapshot?.isGroup == true ||
+                    val now = currentChatRoot(pkg)
+                    val nowSnapshot = now?.takeIf { it.pkg == pkg }
+                        ?.let { adapters[pkg]?.extract(it.root, resources) }
+                    if (now?.pkg != pkg || nowSnapshot?.isGroup == true ||
                         (title != null && nowSnapshot?.title != title)) {
                         cancelWork(); overlay?.showError("识别时会话发生变化，请重试"); return@recognize
                     }
@@ -911,7 +2122,7 @@ open class ChatCaptureService : AccessibilityService() {
                     activePkg = pkg
                     if (snapshot.messages.isEmpty()) { overlay?.showError("没有识别到文字；受保护画面无法读取"); return@recognize }
                     updateBindingSummary(snapshot, pkg)
-                    showBinding { reviewSnapshot(currentSnapshot ?: snapshot, pkg) }
+                    showBinding(afterSave = { reviewSnapshot(currentSnapshot ?: snapshot, pkg) })
                 }
             }
             resume(0)
@@ -930,12 +2141,14 @@ open class ChatCaptureService : AccessibilityService() {
     private fun startBackfillPrompt() {
         if (backfillActive) { overlay?.toast("补录正在进行"); return }
         if (session.reviewPending || session.analyzing) { overlay?.toast("请先完成当前操作"); return }
-        val root = rootInActiveWindow ?: return
-        val pkg = root.packageName?.toString().orEmpty()
+        // The bubble menu owns focus while this runs; never classify our panel.
+        val hit = currentChatRoot()
+        val pkg = hit?.pkg.orEmpty()
         if (pkg != WECHAT_PACKAGE && pkg != QQ_PACKAGE) {
             overlay?.showError("请先进入微信或 QQ 的一对一聊天"); return
         }
-        val live = adapters[pkg]?.extract(root, resources)
+        val live = hit?.takeIf { it.pkg == pkg }
+            ?.let { adapters[pkg]?.extract(it.root, resources) }
             ?: run { overlay?.showError("当前不在可识别的聊天窗口"); return }
         if (live.isGroup) { overlay?.showError("暂不支持群聊"); return }
         if (!prefs.isAllowed(live.title)) { overlay?.showError("此会话不在白名单内"); return }
@@ -950,7 +2163,7 @@ open class ChatCaptureService : AccessibilityService() {
         activePkg = pkg
         overlay?.showBackfillPrompt(title, BackfillPlan.TARGET_MESSAGES,
             onStart = { n -> startBackfill(n, pkg, title) },
-            onCancel = { overlay?.showIdle(title) })
+            onCancel = { overlay?.showCoachMenu(title) })
     }
 
     private fun startBackfill(target: Int, pkg: String, title: String?) {
@@ -959,6 +2172,7 @@ open class ChatCaptureService : AccessibilityService() {
         backfillActive = true
         backfillToken = token
         backfillTitle = title
+        backfillPkg = pkg
         CrashLogger.diag(this, "backfill start target=$target")
         overlay?.showBackfillProgress()
         overlay?.setPanelTouchPassthrough(true)
@@ -971,7 +2185,9 @@ open class ChatCaptureService : AccessibilityService() {
     private fun awaitChatWindowForBackfill(pkg: String, title: String?, target: Int,
                                            token: WorkToken, attempt: Int) {
         if (!backfillActive || !session.isCurrent(token)) return
-        val live = rootInActiveWindow?.packageName?.toString()
+        // The progress panel may still own focus in this app; inspect the
+        // underlying application window instead of rootInActiveWindow.
+        val live = currentChatRoot(pkg)?.pkg
         if (live == pkg) return startBackfillLoop(pkg, title, target, token)
         if (attempt >= BACKFILL_FOCUS_RETRIES) {
             stopBackfill(notify = false)
@@ -997,9 +2213,9 @@ open class ChatCaptureService : AccessibilityService() {
 
     /** Read the visible screen as messages plus the message-area bounds. */
     private fun readBackfillScreen(pkg: String): BackfillScreen? {
-        val root = rootInActiveWindow ?: return null
-        if (root.packageName?.toString() != pkg) return null
-        val snap = adapters[pkg]?.extract(root, resources) ?: return null
+        val hit = currentChatRoot(pkg) ?: return null
+        if (hit.pkg != pkg) return null
+        val snap = adapters[pkg]?.extract(hit.root, resources) ?: return null
         if (snap.isGroup) return null
         val messages = snap.messages.filter { it.text.isNotBlank() }
         if (messages.isEmpty()) return null
@@ -1036,19 +2252,18 @@ open class ChatCaptureService : AccessibilityService() {
      * handle a momentarily missing window.
      */
     private fun verifyBackfillFrame(pkg: String): BackfillRead? {
-        val root = rootInActiveWindow ?: return BackfillRead.Unreadable
-        val livePkg = root.packageName?.toString()
-        // While our own focusable overlay (or the IME) owns the active window,
-        // the chat app is still behind it. That is a transient focus state, NOT
-        // a conversation switch — treating it as one made the very first read
-        // after tapping "开始补录" abort the run.
-        if (livePkg == packageName) return BackfillRead.Unreadable
+        // While our own focusable overlay (or the IME) owns rootInActiveWindow,
+        // the chat application window is still present beneath it. Treat a
+        // missing underlying root as transient and only call it a switch when a
+        // different supported chat application is genuinely visible.
+        val hit = currentChatRoot(pkg) ?: return BackfillRead.Unreadable
+        val livePkg = hit.pkg
         if (livePkg != pkg) {
             Log.i(TAG, "backfill identity changed: live=$livePkg expected=$pkg")
             CrashLogger.diag(this, "identityChanged live=$livePkg expected=$pkg")
             return BackfillRead.IdentityChanged
         }
-        val live = adapters[pkg]?.extract(root, resources) ?: return BackfillRead.Unreadable
+        val live = adapters[pkg]?.extract(hit.root, resources) ?: return BackfillRead.Unreadable
         if (live.isGroup) return BackfillRead.IdentityChanged
         val liveTitle = live.title?.takeUnless { isTransientTitle(it) }
         val expected = backfillTitle ?: manualWindowTitle
@@ -1083,7 +2298,7 @@ open class ChatCaptureService : AccessibilityService() {
     }
 
     private fun ocrBackfillScreen(pkg: String, cb: (BackfillRead) -> Unit) {
-        if (rootInActiveWindow?.packageName?.toString() != pkg) { cb(BackfillRead.IdentityChanged); return }
+        if (currentChatRoot(pkg)?.pkg != pkg) { cb(BackfillRead.Unreadable); return }
         screenCapture.capture { result ->
             when (result) {
                 is ScreenCapture.Result.Ok -> {
@@ -1108,8 +2323,8 @@ open class ChatCaptureService : AccessibilityService() {
                                        originX: Int, originY: Int, pkg: String,
                                        cb: (BackfillRead) -> Unit) {
         ocr.scaleX = scaleX; ocr.scaleY = scaleY; ocr.originX = originX; ocr.originY = originY
-        val live = rootInActiveWindow?.takeIf { it.packageName?.toString() == pkg }
-            ?.let { adapters[pkg]?.extract(it, resources) }
+        val live = currentChatRoot(pkg)?.takeIf { it.pkg == pkg }
+            ?.let { adapters[pkg]?.extract(it.root, resources) }
         val region = screenToBitmapRegion(live, bmp)
         val band = backfillBand(live)
         ocr.recognize(bmp, region) { lines ->
@@ -1202,7 +2417,8 @@ open class ChatCaptureService : AccessibilityService() {
      */
     private fun scrollBackfill(step: ScrollStep, done: () -> Unit) {
         val towardOlder = step.endY > step.startY
-        val node = findScrollableMessageList()
+        val pkg = backfillPkg
+        val node = findScrollableMessageList(pkg)
         if (node != null) {
             val action = if (towardOlder)
                 AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
@@ -1225,8 +2441,9 @@ open class ChatCaptureService : AccessibilityService() {
      * Preferring the largest overlap keeps us off nested horizontal scrollers and
      * off a scrollable input area.
      */
-    private fun findScrollableMessageList(): AccessibilityNodeInfo? {
-        val root = rootInActiveWindow ?: return null
+    private fun findScrollableMessageList(pkg: String? = null): AccessibilityNodeInfo? {
+        val root = if (pkg.isNullOrBlank()) rootInActiveWindow else currentChatRoot(pkg)?.root
+            ?: return null
         val h = resources.displayMetrics.heightPixels
         val bandTop = (h * 0.10f).toInt()
         val bandBottom = (h * 0.90f).toInt()
@@ -1283,7 +2500,7 @@ open class ChatCaptureService : AccessibilityService() {
         if (notify) {
             val title = currentSnapshot?.title
             session.reset()
-            overlay?.showIdle(title)
+            overlay?.showCoachMenu(title)
             overlay?.toast("已停止补录")
         }
     }
@@ -1313,16 +2530,15 @@ open class ChatCaptureService : AccessibilityService() {
                     // Dropping a pending transcript must not wipe the tracked
                     // conversation: re-read the live window so the panel keeps
                     // showing the correct binding instead of "未绑定对象".
-                    val liveRoot = rootInActiveWindow
-                    val liveSnap = liveRoot?.takeIf { it.packageName?.toString() == pkg }
-                        ?.let { adapters[pkg]?.extract(it, resources) }
+                    val liveSnap = currentChatRoot(pkg)?.takeIf { it.pkg == pkg }
+                        ?.let { adapters[pkg]?.extract(it.root, resources) }
                     if (liveSnap != null && !liveSnap.isGroup) {
                         activePkg = pkg
                         currentSnapshot = liveSnap
                         updateBindingSummary(liveSnap, pkg)
                         overlay?.showIdle(liveSnap.title ?: title)
                     } else {
-                        overlay?.showIdle(title)
+                        overlay?.showCoachMenu(title)
                     }
                 }
             })
@@ -1356,27 +2572,51 @@ open class ChatCaptureService : AccessibilityService() {
         val snapshot = ChatSnapshot(identityTitle, messages,
             note = "自动补录 · 原文与说话人已人工核对")
         currentSnapshot = snapshot
+        lastReviewedSnapshot = snapshot
+        overlay?.setSnapshot(snapshot)
         activePkg = pkg
         lastAnalysis = null; lastAnalyzedSnapshot = null; lastContext = null
-        // Persist FIRST, then tell the panel what happened:
-        //  - a failed save must not be dressed up as "分析中…", and
-        //  - the "已存 N 条" line has to be computed AFTER the write, or it keeps
-        //    showing the pre-save count and looks like nothing was saved.
-        val store = KbStore.get(this)
-        val before = store.logSize(binding.contactId)
-        if (prefs.contextEnabled && !store.rememberBackfill(binding.contactId, pkg, messages)) {
-            CrashLogger.diag(this, "confirmBackfill aborted: save failed")
-            overlay?.showError("历史保存失败，本轮未调用模型，请重试"); return
-        }
-        CrashLogger.diag(this, "confirmBackfill saved contextEnabled=${prefs.contextEnabled} " +
-            "entries=$before->${store.logSize(binding.contactId)}")
-        updateBindingSummary(snapshot, pkg)
-        overlay?.showLoading()
         pendingSnapshot = snapshot
-        runAnalysis(token)
+        if (!prefs.contextEnabled) {
+            updateBindingSummary(snapshot, pkg)
+            overlay?.showLoading { cancelReplyAnalysis() }
+            runAnalysis(token, requireForeground = true)
+            return
+        }
+        // JSON history I/O belongs on the capture worker. Keeping it here blocked
+        // the main thread exactly after the user tapped "confirm" in a long review.
+        if (!session.beginAnalysis(token)) return
+        reviewCommitPending = true
+        val store = KbStore.get(this)
+        submit(token) {
+            val saved = try {
+                val before = store.logSize(binding.contactId)
+                val ok = store.rememberBackfill(binding.contactId, pkg, messages)
+                if (ok) {
+                    CrashLogger.diag(this, "confirmBackfill saved entries=$before->" +
+                        store.logSize(binding.contactId))
+                }
+                ok
+            } catch (_: CancellationException) {
+                return@submit
+            } catch (_: Exception) {
+                false
+            }
+            main.post {
+                reviewCommitPending = false
+                if (!session.finishAnalysis(token)) return@post
+                if (!saved) {
+                    CrashLogger.diag(this, "confirmBackfill aborted: save failed")
+                    overlay?.showError("历史保存失败，本轮未调用模型，请重试"); return@post
+                }
+                updateBindingSummary(snapshot, pkg)
+                overlay?.showLoading { cancelReplyAnalysis() }
+                runAnalysis(token, requireForeground = true)
+            }
+        }
     }
 
-    private fun runAnalysis(token: WorkToken = session.current) {
+    private fun runAnalysis(token: WorkToken = session.current, requireForeground: Boolean = false) {
         if (!session.isCurrent(token) || session.analyzing) return
         val snapshot = pendingSnapshot ?: return
         pendingSnapshot = null
@@ -1386,7 +2626,9 @@ open class ChatCaptureService : AccessibilityService() {
             overlay?.showError("请先在设置里配置策略接口地址、模型 ID 和密钥"); return
         }
         if (!session.beginAnalysis(token)) return
-        overlay?.showLoading(); overlay?.setNote(snapshot.note); overlay?.setSnapshot(snapshot)
+        lastReviewedSnapshot = snapshot
+        overlay?.showLoading { cancelReplyAnalysis() }
+        overlay?.setNote(snapshot.note); overlay?.setSnapshot(snapshot)
         val client = JevClient(prefs, applicationContext)
         val rel = prefs.relationship
         submit(token) {
@@ -1396,7 +2638,8 @@ open class ChatCaptureService : AccessibilityService() {
                 Log.w(TAG, "context build failed: ${e.javaClass.simpleName}"); null
             }
             main.post {
-                if (session.isCurrent(token) && snapshotIsCurrent(snapshot, pkg))
+                if (session.isCurrent(token) && snapshotIsCurrent(snapshot, pkg) &&
+                    (!requireForeground || analysisDeliveryMayShow))
                     overlay?.setContextInfo(ctx?.notes?.size ?: 0, ctx?.history?.size ?: 0)
             }
 
@@ -1404,20 +2647,29 @@ open class ChatCaptureService : AccessibilityService() {
             token.checkActive()
             val judgment = client.judge(snapshot, rel, ctx)
             if (judgment.error != null) {
-                finishAnalysis(token, snapshot, pkg) { overlay?.showError(judgment.error) }
+                finishAnalysis(token, snapshot, pkg, requireForeground) { overlay?.showError(judgment.error) }
             } else {
-                main.post { if (session.isCurrent(token) && snapshotIsCurrent(snapshot, pkg)) overlay?.showJudgment(judgment) }
+                main.post {
+                    if (session.isCurrent(token) && snapshotIsCurrent(snapshot, pkg) &&
+                        (!requireForeground || analysisDeliveryMayShow)) overlay?.showJudgment(judgment)
+                }
                 token.checkActive()
                 var replyError: String? = null
                 val ranked = try { client.draftAndRank(snapshot, rel, ctx, judgment) } catch (e: Exception) {
                     replyError = e.message ?: e.javaClass.simpleName
                     emptyList()
                 }
-                finishAnalysis(token, snapshot, pkg) {
+                finishAnalysis(token, snapshot, pkg, requireForeground) {
                     lastAnalysis = judgment.copy(rankedReplies = ranked)
                     lastAnalyzedSnapshot = snapshot
                     lastContext = ctx
-                    overlay?.showReplies(ranked, replyError) { text -> fillInput(text, snapshot, pkg) }
+                    // finishAnalysis revalidated this original snapshot above.
+                    // Capture the fill identity now, not when a later button is tapped.
+                    val fillTarget = replyFillTarget(
+                        currentSnapshot, snapshot, manualWindowTitle, pkg)
+                    overlay?.showReplies(ranked, replyError) { text ->
+                        fillReplyCandidate(text, fillTarget, pkg)
+                    }
                 }
             }
         }
@@ -1426,28 +2678,31 @@ open class ChatCaptureService : AccessibilityService() {
     private fun snapshotIsCurrent(snapshot: ChatSnapshot, pkg: String): Boolean {
         if (!session.current.isActive()) return false
         val current = currentSnapshot ?: return false
-        val root = rootInActiveWindow ?: return false
-        // While our own focusable panel (binding/review editor) owns focus,
-        // rootInActiveWindow is us, not the chat app. That is not a switch, so
-        // fall back to the package this round was started for.
-        val livePackage = root.packageName?.toString()
-        if (livePackage == packageName) {
-            return pkg.isNotBlank() && current.title == snapshot.title &&
-                current.signature() == snapshot.signature()
-        }
-        if (pkg.isBlank() || livePackage != pkg ||
-            current.title != snapshot.title || current.signature() != snapshot.signature()) return false
+        if (pkg.isBlank() || current.title != snapshot.title ||
+            current.signature() != snapshot.signature()) return false
+        val hit = currentChatRoot(pkg) ?: return false
+        val root = hit.root
         // A new chat can be visible before OCR finishes and updates currentSnapshot.
         // Check the live title too, so the previous chat's result cannot flash over it.
-        val adapter = adapters[pkg] ?: return true // manual OCR in an unadapted app
-        val live = adapter.extract(root, resources)
-        return ConversationIdentity.matches(pkg, snapshot.title, root.packageName?.toString(),
-            live?.title?.takeUnless { isTransientTitle(it) }, live?.isGroup == true, manualWindowTitle)
+        val adapter = adapters[hit.pkg] ?: return hit.pkg == pkg
+        val live = adapter.extract(root, resources) ?: return false
+        return chatIdentityMatchesForWrite(snapshot, live)
     }
 
-    private fun finishAnalysis(token: WorkToken, snapshot: ChatSnapshot, pkg: String, display: () -> Unit) {
+    /** A user-initiated result may be shown; a background one must still be in the chat app. */
+    private val analysisDeliveryMayShow: Boolean
+        get() = foregroundAllowed && overlay?.isShowing() == true
+
+    private fun finishAnalysis(
+        token: WorkToken,
+        snapshot: ChatSnapshot,
+        pkg: String,
+        requireForeground: Boolean = false,
+        display: () -> Unit
+    ) {
         main.post {
             if (!session.finishAnalysis(token)) return@post
+            if (requireForeground && !analysisDeliveryMayShow) return@post
             if (snapshotIsCurrent(snapshot, pkg)) display()
         }
     }
@@ -1460,25 +2715,34 @@ open class ChatCaptureService : AccessibilityService() {
      * spacing. Nobody can tell who said what this way, so everything is filed as
      * the other person and the panel says so.
      */
-    private fun ocrCaptureManual() {
+    private fun ocrCaptureManual(
+        rootOverride: AccessibilityNodeInfo? = null,
+        pkgOverride: String? = null
+    ) {
         if (!session.current.isActive()) return
-        val root = rootInActiveWindow
-        val pkg = root?.packageName?.toString() ?: foregroundPkg ?: activePkg ?: ""
-        // Top bar text, if this app has one we can read; else the first OCR line.
-        val extracted = root?.let { adapters[pkg]?.extract(it, resources) }
-        if (extracted?.isGroup == true) { overlay?.showError("暂不支持群聊"); return }
-        val title = extracted?.title ?: root?.let {
-            findTitleInActionBar(it, resources.displayMetrics.widthPixels, resources, 0.15, 0.85)
+        val liveChat = if (rootOverride == null) currentChatRoot() else null
+        val root = rootOverride ?: liveChat?.root
+        val pkg = pkgOverride?.takeIf { it.isNotBlank() }
+            ?: liveChat?.pkg
+            ?: foregroundPkg?.takeUnless { it == packageName }
+            ?: activePkg.orEmpty()
+        if (root == null || pkg.isBlank() || pkg == packageName) {
+            overlay?.showError("当前没有可读取的聊天窗口。请先打开聊天页面，或导入聊天截图。")
+            return
         }
+        // Top bar text, if this app has one we can read; else the first OCR line.
+        val extracted = adapters[pkg]?.extract(root, resources)
+        if (extracted?.isGroup == true) { overlay?.showError("暂不支持群聊"); return }
+        val title = extracted?.title ?: findTitleInActionBar(
+            root, resources.displayMetrics.widthPixels, resources, 0.15, 0.85)
         // Remember a usable name BEFORE cancelWork(), which clears session state
         // (including the confirmed name) and would otherwise make the identity
         // check fail for a window whose own title is unreadable.
-        val remembered = manualWindowTitle
-            ?: title?.takeUnless { isTransientTitle(it) }
-            ?: boundContact(title, pkg)?.title
+        val remembered = ConversationBindingKey.resolve(title, manualWindowTitle)
         cancelWork()
         activePkg = pkg
         manualWindowTitle = remembered
+        runCatching { root.recycle() }
         ocrCapture(currentSnapshot ?: extracted, emptyList(), pkg, manual = true)
     }
 
@@ -1509,10 +2773,10 @@ open class ChatCaptureService : AccessibilityService() {
         val token = session.current
         if (ocrBusy || !token.isActive()) return
         ocrBusy = true
-        screenCapture.capture { res ->
+        captureScreenshot(pkg) { res ->
             if (!session.isCurrent(token)) {
                 if (res is ScreenCapture.Result.Ok) runCatching { res.bitmap.recycle() }
-                return@capture
+                return@captureScreenshot
             }
             when (res) {
                 is ScreenCapture.Result.Failed -> {
@@ -1530,7 +2794,7 @@ open class ChatCaptureService : AccessibilityService() {
                 is ScreenCapture.Result.Ok -> {
                     if (prefs.ocrEngine == Prefs.OCR_VISION) {
                         ocrCloud(res.bitmap, snapshot, pkg, manual, token)
-                        return@capture
+                        return@captureScreenshot
                     }
                     ocr.scaleX = res.scaleX; ocr.scaleY = res.scaleY
                     ocr.originX = res.originX; ocr.originY = res.originY
@@ -1637,13 +2901,12 @@ open class ChatCaptureService : AccessibilityService() {
     /**
      * Reads the conversation name from the title strip.
      *
-     * A title already read from the node tree always wins. Otherwise the strip is
-     * OCR'd on-device; when that yields nothing usable the tree title (possibly
-     * null) is kept, so an unreadable name is never invented.
+     * The node-tree title and the calibrated OCR strip are compared. One source
+     * may fill a missing side, but conflicting names resolve to null so the user
+     * confirms instead of silently carrying either source into a binding.
      */
     private fun ocrTitle(bmp: Bitmap, treeTitle: String?, pkg: String, done: (String?) -> Unit) {
         val tree = treeTitle?.takeIf { it.isNotBlank() }
-        if (tree != null) { done(tree); return }
         // The title area is whatever the user selected for THIS app during
         // calibration (WeChat and QQ differ). With no saved region we do not
         // guess at a band: an invented crop could clip the name or read a message
@@ -1651,12 +2914,14 @@ open class ChatCaptureService : AccessibilityService() {
         // the honest outcome.
         val region = TitleRegions.decode(prefs.titleRegions)[pkg]
         val px = region?.pixelsFor(bmp.width, bmp.height)
-        if (px == null) { done(null); return }
+        if (px == null) { done(tree); return }
         val band = Rect(px[0], px[1], px[2], px[3])
         ocr.recognize(bmp, band) { lines ->
             val picked = ChatTitle.pick(lines.map { it.text to it.bounds.top })
-            Log.i(TAG, "ocr title region lines=${lines.size} picked=${picked != null}")
-            done(picked)
+            val resolved = ConversationTitleSources.resolve(tree, picked)
+            Log.i(TAG, "ocr title region lines=${lines.size} tree=${tree != null} " +
+                "ocr=${picked != null} resolved=${resolved != null} conflict=${tree != null && picked != null && resolved == null}")
+            done(resolved)
         }
     }
 
@@ -1712,7 +2977,7 @@ open class ChatCaptureService : AccessibilityService() {
 
     /** Shared tail of both OCR paths: dedupe, then analyze or park the bubble. */
     private fun finishOcrSnapshot(snapshot: ChatSnapshot, pkg: String, manual: Boolean, token: WorkToken) {
-        if (!session.isCurrent(token) || rootInActiveWindow?.packageName?.toString() != pkg) return
+        if (!session.isCurrent(token) || currentChatRoot(pkg)?.pkg != pkg) return
         ocrBusy = false
         // Counts only — OCR'd chat text never goes to logcat.
         Log.i(TAG, "ocr[$pkg] msgs=${snapshot.messages.size} manual=$manual")
@@ -1724,7 +2989,6 @@ open class ChatCaptureService : AccessibilityService() {
 
         if (pkg.isNotEmpty() && pkg != activePkg) { activePkg = pkg; lastSignature = "" }
         currentSnapshot = snapshot
-        updateBindingSummary(snapshot, pkg)
         val sig = snapshot.signature()
         // Manual taps always re-run; the automatic path dedupes like the tree path.
         if (!manual && sig == lastSignature) {
@@ -1747,11 +3011,13 @@ open class ChatCaptureService : AccessibilityService() {
         if (boundContact(snapshot.title, pkg) == null) {
             // Bind once; the retry re-reads the live snapshot so it can never
             // re-enter with a stale, already-cleared conversation.
-            showBinding { currentSnapshot?.let { if (session.current.isActive()) reviewSnapshot(it, pkg) } }
+            showBinding(afterSave = {
+                currentSnapshot?.let { if (session.current.isActive()) reviewSnapshot(it, pkg) }
+            })
             return
         }
         if (!snapshotIsCurrent(snapshot, pkg)) {
-            val liveTitle = rootInActiveWindow?.packageName?.toString()
+            val liveTitle = currentChatRoot(pkg)?.pkg
             Log.w(TAG, "identity check failed pkg=$pkg livePkg=$liveTitle " +
                 "snapTitleLen=${snapshot.title?.length ?: -1} " +
                 "manualLen=${manualWindowTitle?.length ?: -1} " +
@@ -1762,7 +3028,7 @@ open class ChatCaptureService : AccessibilityService() {
         val token = session.beginReview() ?: return
         overlay?.showReview(snapshot, onConfirm = { confirmed ->
             if (!session.isCurrent(token) || !session.reviewPending) return@showReview
-            overlay?.showLoading()
+            overlay?.showLoading { cancelReplyAnalysis() }
             completeReviewConfirmation(confirmed, pkg, token)
         }, onCancel = {
             if (session.isCurrent(token)) {
@@ -1787,7 +3053,7 @@ open class ChatCaptureService : AccessibilityService() {
         attempt: Int = 0
     ) {
         if (!session.isCurrent(token) || !session.reviewPending) return
-        val livePkg = rootInActiveWindow?.packageName?.toString()
+        val livePkg = currentChatRoot(pkg)?.pkg
         when (reviewConfirmationState(livePkg, packageName, pkg)) {
             ReviewConfirmationState.WAIT_FOR_CHAT_WINDOW -> {
                 if (attempt < REVIEW_FOCUS_RETRIES) {
@@ -1810,60 +3076,140 @@ open class ChatCaptureService : AccessibilityService() {
                 if (!session.confirmReview(token)) return
                 overlay?.finishReview()
                 currentSnapshot = confirmed
+                lastReviewedSnapshot = confirmed
+                overlay?.setSnapshot(confirmed)
                 pendingSnapshot = confirmed
                 main.removeCallbacks(debounce)
-                // Persist before checking model credentials or starting any paid request.
-                if (prefs.contextEnabled && !KbStore.get(this).rememberReviewed(confirmed.title, pkg, confirmed.messages)) {
-                    overlay?.showError("历史保存失败，本轮未调用模型，请重试"); return
+                if (!prefs.contextEnabled) {
+                    updateBindingSummary(confirmed, pkg)
+                    runAnalysis(token, requireForeground = true)
+                    return
                 }
-                updateBindingSummary(confirmed, pkg)
-                runAnalysis(token)
+                // Persist before checking model credentials or starting any paid
+                // request, but do not hold the main thread while JSON history loads.
+                if (!session.beginAnalysis(token)) return
+                reviewCommitPending = true
+                submit(token) {
+                    val saved = try {
+                        KbStore.get(this).rememberReviewed(confirmed.title, pkg, confirmed.messages)
+                    } catch (_: CancellationException) {
+                        return@submit
+                    } catch (_: Exception) {
+                        false
+                    }
+                    main.post {
+                        reviewCommitPending = false
+                        if (!session.finishAnalysis(token)) return@post
+                        if (!saved) {
+                            overlay?.showError("历史保存失败，本轮未调用模型，请重试"); return@post
+                        }
+                        updateBindingSummary(confirmed, pkg)
+                        runAnalysis(token, requireForeground = true)
+                    }
+                }
             }
         }
     }
 
     /** Fill only a verified, still-current chat input box (never sends). */
     private fun fillInput(text: String, snapshot: ChatSnapshot, pkg: String) {
-        val token = session.current
-        submit(token) {
-            // The panel collapses as part of the tap, and focus returns to the
-            // chat app asynchronously. Reading the tree too early finds our own
-            // overlay (or the IME) and reports "input box not confirmed", so the
-            // draft is never written. Wait briefly for the chat window to return.
+        Log.i(TAG, "fill start pkg=$pkg titleLen=${snapshot.title?.length ?: -1} " +
+            "messages=${snapshot.messages.size}")
+        // The fill is owned by the result card the user just tapped, not by the
+        // capture round that produced the result. A focus change or an automatic
+        // re-capture must not interrupt the write; the identity and draft checks
+        // below still refuse to write into a changed or already-used composer.
+        val token = WorkToken { fillLifecycle.isActive() }
+        synchronized(fillTokenLock) { fillToken = token }
+        submit(fillLifecycle, token) {
             waitForChatWindow(pkg, token)
-            val edit = verifiedInput(snapshot, pkg)
-            val before = edit?.text?.toString()
-            // Existing drafts belong to the user. Never clear or overwrite them.
-            if (edit == null || before == null || before.isNotEmpty()) {
+
+            fun readEmptyEditor(): VerifiedComposer? {
+                val verified = verifiedInput(snapshot, pkg) ?: return null
+                val editor = verified.editor
+                Log.i(TAG, "fill composer id=${editor.viewIdResourceName.orEmpty()} " +
+                    "class=${editor.className?.toString().orEmpty()} draftLen=${verified.draft.length} " +
+                    "showingHint=${runCatching { editor.isShowingHintText }.getOrDefault(false)}")
+                return verified
+            }
+
+            // The fill button collapses the panel and releases window focus.
+            // The chat tree can briefly lose its title or composer during that
+            // transition; settle before the first strict verification.
+            var initial: VerifiedComposer? = null
+            repeat(FILL_INITIAL_RETRIES) { attempt ->
                 token.checkActive()
+                initial = readEmptyEditor()
+                if (initial != null || attempt == FILL_INITIAL_RETRIES - 1) return@repeat
+                Thread.sleep(FILL_INITIAL_RETRY_MS)
+            }
+            // Existing drafts belong to the user. A hint exposed as text by
+            // accessibility is not a draft and is handled by composerDraftText().
+            val lastVerified: VerifiedComposer = initial ?: run {
                 copyToClipboard(text)
-                main.post { if (session.isCurrent(token)) overlay?.toast("会话或输入框未确认，或已有草稿；已复制，请手动粘贴") }
+                main.post { if (token.isActive()) overlay?.toast("会话或输入框未确认，或已有草稿；已复制，请手动粘贴") }
                 return@submit
             }
-            token.checkActive()
-            var ok = setTextRaw(edit, text)
-            Thread.sleep(150)
-            var after = verifiedInput(snapshot, pkg)?.text?.toString()
-            ok = ok && after == text
-            // A failed SET_TEXT may still have landed. Paste only when a fresh read
-            // proves the box is empty; never clear a box to make the fallback work.
-            if (!ok && after == "") {
-                val focused = verifiedInput(snapshot, pkg)
-                if (focused != null && focused.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                    Thread.sleep(150)
-                    if (verifiedInput(snapshot, pkg)?.text?.toString() == "") {
-                        token.checkActive()
-                        copyToClipboard(text)
-                        focused.performAction(AccessibilityNodeInfo.ACTION_PASTE)
-                        Thread.sleep(150)
-                        after = verifiedInput(snapshot, pkg)?.text?.toString()
-                        ok = after == text
+            var freshAfterFocus = focusAndRecheck(lastVerified, snapshot, pkg, ::readEmptyEditor)
+            // A focus transition can invalidate the freshly read node before the
+            // tree rebuilds. Retry with the same strict identity/empty check rather
+            // than writing to a stale node or copying the candidate to a draft.
+            repeat(FILL_FOCUS_RETRIES - 1) {
+                if (freshAfterFocus != null || !token.isActive()) return@repeat
+                // Focus/IME transition transiently hides the editor in some
+                // accessibility trees. Give the chat window a short settle
+                // window on every retry, and ask the app to return focus only
+                // after the tree exposes the chat again.
+                Thread.sleep(FILL_FOCUS_RETRY_MS)
+                token.checkActive()
+                repeat(FILL_VERIFY_RETRIES) inner@ { verifyAttempt ->
+                    if (freshAfterFocus != null || !token.isActive()) return@inner
+                    freshAfterFocus = focusAndRecheck(lastVerified, snapshot, pkg, ::readEmptyEditor)
+                    if (freshAfterFocus == null && verifyAttempt < FILL_VERIFY_RETRIES - 1) {
+                        Thread.sleep(FILL_VERIFY_RETRY_MS)
                     }
                 }
             }
+            if (!token.isActive()) return@submit
+            val verifiedAfterFocus: VerifiedComposer = freshAfterFocus ?: run {
+                copyToClipboard(text)
+                main.post { if (token.isActive()) overlay?.toast("会话或输入框未确认，或已有草稿；已复制，请手动粘贴") }
+                return@submit
+            }
+
+            token.checkActive()
+            val firstSet = setTextRaw(verifiedAfterFocus.editor, text)
+            Log.i(TAG, "fill setText first=$firstSet")
+            var after = waitForComposerText(text, snapshot, pkg, token)
+
+            // Some editors require focus before receiving ACTION_SET_TEXT. Retry
+            // once, but only while a fresh read still proves the composer empty.
+            if (after != text && after.isNullOrEmpty()) {
+                val retryBase = readEmptyEditor()
+                if (retryBase != null) {
+                    val retryEditor = focusAndRecheck(
+                        retryBase, snapshot, pkg, ::readEmptyEditor)
+                    if (retryEditor != null) {
+                        val retried = setTextRaw(retryEditor.editor, text)
+                        Log.i(TAG, "fill setText retry=$retried")
+                        after = waitForComposerText(text, snapshot, pkg, token)
+                    }
+                }
+            }
+
+            // Do not use ACTION_PASTE as a fallback. It depends on the IME/editor's
+            // current selection and action mode; on WeChat/OEM trees that turned a
+            // protected draft or a whole-composer selection into mixed text, and
+            // the system overlay toolbar then intercepted BACK. If SET_TEXT did
+            // not produce exactly the candidate, copy for the user and stop.
+            if (after != text) {
+                Log.i(TAG, "fill paste fallback skipped: exact set-text readback required")
+            }
+
+            val ok = readbackIsExactCandidate(after, text)
             Log.i(TAG, "fill: verified=$ok readback=${after?.length ?: -1}")
             main.post {
-                if (!session.isCurrent(token)) return@post
+                if (!token.isActive()) return@post
                 if (ok) overlay?.toast("已填入，确认后自己发送")
                 else {
                     copyToClipboard(text)
@@ -1873,18 +3219,59 @@ open class ChatCaptureService : AccessibilityService() {
         }
     }
 
+    /**
+     * Focus the verified composer, then accept only a fresh empty read as proof
+     * that the draft can be written. The input node is intentionally re-read:
+     * focus can detach the previous node from the accessibility tree.
+     */
+    private fun focusAndRecheck(
+        editor: VerifiedComposer,
+        snapshot: ChatSnapshot,
+        pkg: String,
+        readEmptyEditor: () -> VerifiedComposer?
+    ): VerifiedComposer? {
+        // ACTION_CLICK on this composer can select its entire existing content
+        // into an action mode. The next paste/selection replacement can then
+        // append the candidate to the user draft, and the overlay host's system
+        // share/split action mode explains a BACK returning to the launcher.
+        // Focus is enough to request the IME; only an explicit text action writes.
+        editor.editor.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        Thread.sleep(120)
+        val fresh = readEmptyEditor()
+        if (fresh == null) {
+            Log.i(TAG, "fill focus recheck failed pkg=$pkg titleLen=${snapshot.title?.length ?: -1} " +
+                "attemptWindow=${FILL_FOCUS_RETRY_MS * FILL_FOCUS_RETRIES}ms")
+        }
+        return fresh
+    }
+
+    private fun waitForComposerText(
+        expected: String,
+        snapshot: ChatSnapshot,
+        pkg: String,
+        token: WorkToken
+    ): String? {
+        var last: String? = null
+        repeat(8) { attempt ->
+            token.checkActive()
+            val draft = readComposerDraft(snapshot, pkg)
+            if (draft == expected) return draft
+            last = draft
+            if (attempt < 7) Thread.sleep(80)
+        }
+        return last
+    }
+
     /** Blocks (on the worker) until the chat app is the active window, or times out. */
     private fun waitForChatWindow(pkg: String, token: WorkToken) {
-        repeat(20) { attempt ->
+        repeat(30) { attempt ->
             token.checkActive()
-            val root = rootInActiveWindow
-            val live = root?.packageName?.toString()
-            if (live == pkg) {
+            if (currentChatRoot(pkg)?.pkg == pkg) {
                 // Let the window settle so the input box is attached.
                 Thread.sleep(80)
                 return
             }
-            if (attempt < 19) Thread.sleep(50)
+            if (attempt < 29) Thread.sleep(50)
         }
     }
 
@@ -1928,15 +3315,64 @@ open class ChatCaptureService : AccessibilityService() {
      * written. The key (app + readable title, or the confirmed name for an
      * unreadable window) is what actually proves we are in the right chat.
      */
-    private fun verifiedInput(snapshot: ChatSnapshot, pkg: String): AccessibilityNodeInfo? {
-        val root = rootInActiveWindow ?: return null
-        if (root.packageName?.toString() != pkg) return null
-        val fresh = adapters[pkg]?.extract(root, resources) ?: return null
-        if (fresh.isGroup) return null
-        val freshKey = conversationKey(fresh.title)
-        val wantKey = conversationKey(snapshot.title)
-        if (freshKey.isNullOrBlank() || freshKey != wantKey) return null
-        return findEditable(root)
+    private data class VerifiedComposer(
+        val editor: AccessibilityNodeInfo,
+        val draft: String
+    )
+
+    private fun verifiedChatRoot(snapshot: ChatSnapshot, pkg: String): AccessibilityNodeInfo? {
+        val root = currentChatRoot(pkg)?.root
+        if (root == null) {
+            Log.i(TAG, "fill verify step=ROOT pkg=$pkg")
+            return null
+        }
+        val fresh = adapters[pkg]?.extract(root, resources)
+        if (fresh == null) {
+            Log.i(TAG, "fill verify step=EXTRACT pkg=$pkg")
+            return null
+        }
+        if (!chatIdentityMatchesForWrite(snapshot, fresh)) {
+            Log.i(TAG, "fill verify step=IDENTITY pkg=$pkg expectedTitleLen=${
+                snapshot.title?.length ?: -1} liveTitleLen=${fresh.title?.length ?: -1} " +
+                "expectedMsgs=${snapshot.messages.size} liveMsgs=${fresh.messages.size}")
+            return null
+        }
+        return root
+    }
+
+    /** Only an empty composer may be written. A user draft is never overwritten. */
+    private fun verifiedInput(snapshot: ChatSnapshot, pkg: String): VerifiedComposer? {
+        val root = verifiedChatRoot(snapshot, pkg) ?: return null
+        val editor = findEditable(root)
+        if (editor == null) {
+            Log.i(TAG, "fill verify step=EDITOR pkg=$pkg")
+            return null
+        }
+        val draft = composerDraftText(
+            editor.text?.toString(),
+            runCatching { editor.isShowingHintText }.getOrDefault(false))
+        if (draft.isNotEmpty()) {
+            Log.i(TAG, "fill verify step=DRAFT pkg=$pkg draftLen=${draft.length}")
+            return null
+        }
+        return VerifiedComposer(editor, draft)
+    }
+
+    /**
+     * Backread uses the same conversation/editor checks, but intentionally does
+     * not require an empty draft: after ACTION_SET_TEXT the expected text must
+     * be present. Any different draft is reported as a failure and is never
+     * treated as permission to write again.
+     */
+    private fun readComposerDraft(snapshot: ChatSnapshot, pkg: String): String? {
+        val root = verifiedChatRoot(snapshot, pkg) ?: return null
+        val editor = findEditable(root) ?: run {
+            Log.i(TAG, "fill readback step=EDITOR pkg=$pkg")
+            return null
+        }
+        return composeDraftReadback(
+            editor.text?.toString(),
+            runCatching { editor.isShowingHintText }.getOrDefault(false))
     }
 
     /**
@@ -1998,6 +3434,8 @@ open class ChatCaptureService : AccessibilityService() {
 
     override fun onDestroy() {
         super.onDestroy()
+        serviceDestroyed = true
+        cancelFill()
         detachPrefs?.invoke()
         detachPrefs = null
         session.destroy()
@@ -2010,9 +3448,11 @@ open class ChatCaptureService : AccessibilityService() {
         overlay?.onProjectionCapture = null
         overlay?.onImportScreenshot = null
         overlay?.onShowHistory = null
-        overlay?.onOpenChat = null
-        overlay?.onEndChat = null
+        overlay?.onOverlayCoach = null
+        overlay?.onOverlayCoachCancel = null
         overlay?.onConsult = null
+        overlay?.onPanelClosed = null
+        cancelOverlayCoach()
         overlay?.onCalibrateTitleRegion = null
         overlay?.onHidden = null
         overlay?.hide()
@@ -2025,10 +3465,26 @@ open class ChatCaptureService : AccessibilityService() {
         private const val WECHAT_PACKAGE = "com.tencent.mm"
         private const val QQ_PACKAGE = "com.tencent.mobileqq"
         private const val THROTTLE_WAIT_MS = 1100L
+        private const val ACCESSIBILITY_SCAN_DEBOUNCE_MS = 160L
+        private const val FOREIGN_HOLD_MS = 1_500L
+        private const val FOREIGN_FOCUS_RECHECK_MS = 650L
+        private const val FIRST_VISIBILITY_WARN_MS = 2_500L
         private const val BACKFILL_FOCUS_RETRIES = 30
         private const val NODE_SCROLL_SETTLE_MS = 60L
+        private const val BINDING_FOCUS_RETRIES = 20
+        private const val BINDING_FOCUS_RETRY_MS = 50L
+        private const val TITLE_CAPTURE_RETRIES = 15
+        private const val TITLE_CAPTURE_RETRY_MS = 60L
+        private const val TITLE_ACTIVITY_LAUNCH_RETRIES = 8
+        private const val TITLE_ACTIVITY_LAUNCH_RETRY_MS = 80L
         private const val REVIEW_FOCUS_RETRIES = 20
         private const val REVIEW_FOCUS_RETRY_MS = 50L
+        private const val FILL_INITIAL_RETRIES = 4
+        private const val FILL_INITIAL_RETRY_MS = 120L
+        private const val FILL_FOCUS_RETRIES = 6
+        private const val FILL_FOCUS_RETRY_MS = 120L
+        private const val FILL_VERIFY_RETRIES = 3
+        private const val FILL_VERIFY_RETRY_MS = 60L
 
         /** Said on the panel whenever a snapshot came from flat-screen OCR. */
         private const val OCR_NOTE = "OCR 未分边，把全部消息当作对方所说"

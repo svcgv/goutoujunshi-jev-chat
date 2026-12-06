@@ -2,37 +2,86 @@ package com.jev.probe.calibrate
 
 import android.graphics.Bitmap
 
+internal const val WECHAT_PACKAGE = "com.tencent.mm"
+internal const val QQ_PACKAGE = "com.tencent.mobileqq"
+
+internal object TitleCalibrationTarget {
+    fun isSupported(packageName: String): Boolean {
+        val normalized = packageName.trim()
+        return normalized == WECHAT_PACKAGE || normalized == QQ_PACKAGE
+    }
+
+    fun label(packageName: String): String = when (packageName.trim()) {
+        WECHAT_PACKAGE -> "微信"
+        QQ_PACKAGE -> "QQ"
+        else -> packageName.trim()
+    }
+}
+
+data class PendingTitleScreenshot(
+    val bitmap: Bitmap,
+    val targetPackage: String
+)
+
+/**
+ * A single package/value slot whose two fields are always replaced and consumed
+ * together. Keeping this generic lets the lifecycle contract be tested without
+ * constructing an Android Bitmap.
+ */
+internal class OneShotValueHandoff<T>(
+    private val dispose: (T) -> Unit = {}
+) {
+    private val lock = Any()
+    private var pending: Pair<String, T>? = null
+
+    fun put(value: T, key: String) {
+        val replaced = synchronized(lock) {
+            val old = pending?.second
+            pending = key.trim() to value
+            old
+        }
+        if (replaced != null && replaced !== value) dispose(replaced)
+    }
+
+    fun peekKey(): String = synchronized(lock) { pending?.first.orEmpty() }
+
+    fun take(): Pair<String, T>? = synchronized(lock) {
+        val current = pending
+        pending = null
+        current
+    }
+
+    fun clear() {
+        val removed = synchronized(lock) {
+            val current = pending
+            pending = null
+            current
+        }
+        removed?.second?.let(dispose)
+    }
+}
+
 /**
  * Carries one screenshot from the accessibility service to the calibration
  * Activity. Bitmaps cannot go through an Intent (transaction size limits), so a
- * single in-process slot is used; it always holds at most one image and is
- * cleared as soon as the Activity consumes it.
+ * single in-process slot is used. The package and bitmap are kept as one value:
+ * consuming a screenshot can never leave a stale package from an older launch.
  */
 object TitleCalibrationHandoff {
-    @Volatile private var bitmap: Bitmap? = null
-
-    /** Package of the chat app the screenshot belongs to. */
-    @Volatile var targetPackage: String = ""
-        private set
+    private val slot = OneShotValueHandoff<Bitmap> { bitmap ->
+        if (!bitmap.isRecycled) bitmap.recycle()
+    }
 
     fun put(target: Bitmap, pkg: String) {
-        bitmap?.recycle()
-        bitmap = target
-        targetPackage = pkg
+        slot.put(target, pkg)
     }
 
-    /** Takes ownership of the pending image, or null when there is none. */
-    fun take(): Bitmap? {
-        val b = bitmap
-        bitmap = null
-        return b
+    /** Takes ownership of the pending image and the package it belongs to. */
+    fun takePending(): PendingTitleScreenshot? = slot.take()?.let { (pkg, bitmap) ->
+        PendingTitleScreenshot(bitmap, pkg)
     }
-
-    fun peekPackage(): String = targetPackage
 
     fun clear() {
-        bitmap?.recycle()
-        bitmap = null
-        targetPackage = ""
+        slot.clear()
     }
 }

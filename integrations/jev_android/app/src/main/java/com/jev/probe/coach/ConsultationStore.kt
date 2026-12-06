@@ -18,7 +18,9 @@ data class StoredTurn(
     val user: String,
     val assistant: String,
     val task: CoachTask,
-    val at: Long
+    val at: Long,
+    /** Knowledge section ids actually injected into this turn's prompt. */
+    val referenceIds: List<String> = emptyList()
 )
 
 /** Opt-in transcript storage. Defaults OFF and is independent from distilled memory. */
@@ -100,7 +102,9 @@ class ConsultationStore internal constructor(
         .put("contactId", s.contactId ?: JSONObject.NULL).put("title", s.title)
         .put("createdAt", s.createdAt).put("updatedAt", s.updatedAt).put("turns", JSONArray().apply {
             s.turns.forEach { t -> put(JSONObject().put("user", t.user).put("assistant", t.assistant)
-                .put("task", t.task.wire).put("at", t.at)) }
+                .put("task", t.task.wire).put("at", t.at).put("referenceIds", JSONArray().apply {
+                    t.referenceIds.forEach { put(it) }
+                })) }
         })
 
     private fun decode(o: JSONObject): ConsultationSession = ConsultationSession(
@@ -112,7 +116,10 @@ class ConsultationStore internal constructor(
         turns = o.optJSONArray("turns")?.let { a ->
             (0 until a.length()).map { i -> val t = a.optJSONObject(i)
                 StoredTurn(t.optString("user"), t.optString("assistant"),
-                    CoachTask.fromWire(t.optString("task")), t.optLong("at")) }
+                    CoachTask.fromWire(t.optString("task")), t.optLong("at"),
+                    t.optJSONArray("referenceIds")?.let { a ->
+                        (0 until a.length()).mapNotNull { i -> a.optString(i).takeIf { it.isNotBlank() } }
+                    }.orEmpty()) }
         } ?: emptyList())
 
     companion object {

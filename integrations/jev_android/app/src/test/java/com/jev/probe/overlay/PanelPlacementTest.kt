@@ -1,6 +1,7 @@
 package com.jev.probe.overlay
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PanelPlacementTest {
@@ -13,6 +14,15 @@ class PanelPlacementTest {
         // No room on the right, so the panel sits just left of the bubble.
         assertEquals(1000 - 316 - 8 to 200,
             PanelPlacement.place(1000, 200, 52, 316, 600, 1080, 1920, 8))
+    }
+
+    @Test fun narrowScreenPlacesPanelBelowInsteadOfCoveringTheBubble() {
+        // A 360dp-wide phone cannot fit the 52dp bubble and 316dp panel side by side.
+        val (x, y) = PanelPlacement.place(8, 200, 52, 316, 600, 360, 1920, 8)
+
+        assertEquals(8, x)
+        assertEquals(260, y)
+        assertTrue(y >= 200 + 52 + 8)
     }
 
     @Test fun clampsVerticallyAndNeverGoesOffScreen() {

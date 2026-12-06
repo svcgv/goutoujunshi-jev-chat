@@ -15,6 +15,10 @@ internal object ConversationBindingKey {
         return confirmedName?.trim()?.takeIf { it.isNotEmpty() }
     }
 
+    /** A remembered name is evidence only while the live title is genuinely absent. */
+    fun mayUseConfirmedFallback(readableTitle: String?, confirmedName: String?): Boolean =
+        readableTitle.isNullOrBlank() && !confirmedName.isNullOrBlank()
+
     private fun isTransient(title: String): Boolean {
         val trimmed = title.removeSuffix("…").removeSuffix("...").trim()
         if (trimmed.isEmpty()) return true

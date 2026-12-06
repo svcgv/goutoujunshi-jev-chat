@@ -35,6 +35,8 @@ Android 策略判断及候选排序支持配置 OpenAI 兼容代理地址，使�
 
 Android 仍处于预览阶段；本 fork 已加入实验性微信一对一采集。自动测试覆盖上述逻辑；悬浮窗焦点、不同设备的截图能力和实际模型兼容性仍需真机验收。已发送给模型的请求无法撤回；停用后会取消后续步骤并丢弃旧结果。
 
+当前源码版本为 `0.1.23-preview`（安装版本号 23）。本文中的既有 Release 版本号和 APK 链接保留为历史发布记录；当前源码需按 [Android 使用说明](integrations/jev_android/README.md)重新构建。
+
 ## Mac、Windows 与 Android 预览包
 
 直接从 [GitHub Releases 下载页](https://github.com/shengjidaguai-china/goutoujunshi-jev-chat/releases/latest)下载对应平台的文件。Windows 的 ZIP 需完整解压后运行其中的程序。构建记录可在 [GitHub Actions 构建页](https://github.com/shengjidaguai-china/goutoujunshi-jev-chat/actions/workflows/platform-build.yml)查看。

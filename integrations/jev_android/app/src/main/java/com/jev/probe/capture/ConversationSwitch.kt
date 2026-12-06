@@ -27,22 +27,39 @@ internal object ConversationSwitch {
      *
      * Needed because some apps (WeChat) expose no title at all: a title-only
      * comparison sees two conversations as identical and the previous one is kept.
-     * Overlap is the signal — the same chat repeats most of the same recent lines.
+     * Two shared positions and at least one non-generic line are required. With
+     * less evidence this reports a switch so callers reset and ask for confirmation;
+     * carrying the previous object is the unsafe outcome.
      */
     fun isDifferentByMessages(
         trackedMessages: List<String>,
         incomingMessages: List<String>,
-        minShared: Int = 1
+        minShared: Int = 2
     ): Boolean {
-        val tracked = trackedMessages.mapNotNull { normalize(it) }.toSet()
-        val incoming = incomingMessages.mapNotNull { normalize(it) }.toSet()
+        val tracked = trackedMessages.mapNotNull { normalize(it) }
+        val incoming = incomingMessages.mapNotNull { normalize(it) }
         if (tracked.isEmpty() || incoming.isEmpty()) return false
-        val shared = tracked.count { it in incoming }
-        return shared < minShared
+        val incomingCounts = incoming.groupingBy { it }.eachCount()
+        val sharedLines = tracked.groupingBy { it }.eachCount().entries.associate { (line, count) ->
+            line to minOf(count, incomingCounts[line] ?: 0)
+        }.filterValues { it > 0 }
+        val sharedPositions = sharedLines.values.sum()
+        val substantiveShared = sharedLines.keys.count { it !in GENERIC_MESSAGES }
+        return sharedPositions < maxOf(minShared, 2) || substantiveShared == 0
     }
 
+    /**
+     * A generic acknowledgement appears in unrelated chats and is not evidence
+     * that the old conversation is still on screen. If a screen has no stronger
+     * overlap, callers must stop carrying the old object and ask the user.
+     */
     private fun normalize(raw: String): String? =
-        raw.trim().lowercase().takeIf { it.isNotEmpty() }
+        raw.trim().lowercase().takeIf { it.length >= 2 }
+
+    private val GENERIC_MESSAGES = setOf(
+        "在吗", "在么", "在", "你好", "好的", "好", "嗯", "嗯嗯",
+        "哈哈", "哈哈哈", "收到", "行", "可以", "ok", "okay"
+    )
 
     /**
      * Should a window-state event drop an already-confirmed opaque binding?

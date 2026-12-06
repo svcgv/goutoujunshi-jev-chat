@@ -35,6 +35,11 @@ data class MemoryApplyResult(
  * A deliberately small, auditable memory archive. It stores fields and short
  * event summaries, never a full transcript. All operations are synchronous and
  * atomic-file backed so failures can be surfaced to the user.
+ *
+ * Every write goes through [MemoryGate.check]: user-origin rows may state
+ * stable facts, model-origin rows may only add verified-bound events and
+ * grounded hypotheses. [contextFor] is the single authorized read gate — model
+ * context receives rows only while consent is enabled and not paused.
  */
 class CoachMemoryStore internal constructor(
     private val root: File,
@@ -61,6 +66,16 @@ class CoachMemoryStore internal constructor(
                 .thenByDescending { it.updatedAt })
     }
 
+    /** Distinct subject ids with the user's own profile first. */
+    fun subjects(): List<String> = synchronized(lock) {
+        val items = load().items
+        val ids = LinkedHashSet<String>()
+        if (items.any { it.subjectId == MemoryGate.USER_SUBJECT_ID })
+            ids.add(MemoryGate.USER_SUBJECT_ID)
+        items.forEach { ids.add(it.subjectId) }
+        ids.toList()
+    }
+
     fun enable(): Boolean = mutate { it.enabled = true; it.paused = false }
 
     fun pause(): Boolean = mutate { it.paused = true }
@@ -81,6 +96,14 @@ class CoachMemoryStore internal constructor(
 
     fun deleteSubject(subjectId: String): Boolean = mutate {
         it.items.removeAll { row -> row.subjectId == subjectId }
+        // Old undo snapshots must not resurrect the deleted subject. Snapshots
+        // that lose their last row are dropped, so a later undo can never wipe
+        // rows another subject added after that snapshot.
+        val surviving = it.undo.map { snapshot ->
+            snapshot.filterNot { row -> row.subjectId == subjectId }
+        }.filter { snapshot -> snapshot.isNotEmpty() }
+        it.undo.clear()
+        it.undo.addAll(surviving)
     }
 
     fun correct(id: String, value: String): Boolean = synchronized(lock) {
@@ -90,25 +113,63 @@ class CoachMemoryStore internal constructor(
         if (index < 0) return@synchronized false
         pushUndo(s)
         val old = s.items[index]
+        // Keep the original provenance (including a verified message binding)
+        // so a later value correction still shows where the row came from.
         s.items[index] = old.copy(value = v, updatedAt = System.currentTimeMillis(),
-            sourceType = "user_correction", sourceRef = "settings")
+            sourceType = "user_correction",
+            sourceRef = old.sourceRef.ifBlank { "settings" })
         save(s)
     }
 
     /**
      * Applies only when consent is enabled and auto-update is not paused.
-     * Invalid rows are rejected as a batch and never partially written.
+     * Every row is validated by [MemoryGate]; one invalid row rejects the whole
+     * batch with the concrete reason and nothing is written. User dialogs pass
+     * [origin] USER (the default); code persisting model output must pass
+     * MODEL so the model cannot write stable facts. [verifiedRefs] carries the
+     * refs of the messages actually shown to the model this turn
+     * (MemoryGate.verifiedRefs), so `msg:` bindings are checked against real
+     * displayed numbers instead of a format pattern alone.
      */
-    fun apply(updates: List<MemoryUpdate>): MemoryApplyResult = synchronized(lock) {
+    fun apply(
+        updates: List<MemoryUpdate>,
+        origin: MemoryOrigin = MemoryOrigin.USER,
+        verifiedRefs: Set<String> = emptySet()
+    ): MemoryApplyResult
+        = synchronized(lock) {
         if (updates.isEmpty()) return@synchronized MemoryApplyResult(0, 0)
         val s = load()
         if (!s.enabled) return@synchronized MemoryApplyResult(0, updates.size, "尚未同意精简记忆")
         if (s.paused) return@synchronized MemoryApplyResult(0, updates.size, "精简记忆已暂停")
-        val checked = updates.mapNotNull { normalize(it) }
-        if (checked.size != updates.size) return@synchronized MemoryApplyResult(0, updates.size, "记忆字段无效")
+        val checked = updates.map { MemoryGate.check(it, origin, verifiedRefs) }
+        val rejected = checked.firstOrNull { it.update == null }
+        if (rejected != null) {
+            report("coachMemory rejected: ${rejected.reason}")
+            return@synchronized MemoryApplyResult(0, updates.size, rejected.reason)
+        }
+        // A plain citation bound onto this turn's session key may not re-bind
+        // an event that another session already stores under its own key; the
+        // same summary cannot be "this turn's" verified number twice.
+        checked.forEachIndexed { index, decision ->
+            val row = decision.update ?: return@forEachIndexed
+            if (row.scope != MemoryScope.EVENT) return@forEachIndexed
+            val original = updates[index].sourceRef.trim()
+            val turnKey = row.sourceRef.substringAfter('@', "")
+            if (!original.contains('@') || turnKey.isBlank()) return@forEachIndexed
+            val clash = s.items.firstOrNull { existing ->
+                existing.scope == MemoryScope.EVENT && existing.field == row.field &&
+                    existing.value == row.value && existing.sourceRef.contains('@') &&
+                    existing.sourceRef.substringAfter('@') != turnKey
+            }
+            if (clash != null) {
+                report("coachMemory rejected: 事件编号不在本次已核对的消息里")
+                return@synchronized MemoryApplyResult(0, updates.size, "事件编号不在本次已核对的消息里")
+            }
+        }
         pushUndo(s)
         var saved = 0
-        checked.forEach { update ->
+        checked.forEach { decision ->
+            val update = decision.update!!
             val existingIndex = if (update.scope == MemoryScope.EVENT) {
                 s.items.indexOfFirst { it.scope == update.scope && it.subjectId == update.subjectId &&
                     it.field == update.field && it.occurredAt == update.occurredAt }
@@ -119,13 +180,13 @@ class CoachMemoryStore internal constructor(
             val row = MemoryItem(
                 id = if (existingIndex >= 0) s.items[existingIndex].id else newId(),
                 scope = update.scope,
-                subjectId = update.subjectId.trim(),
-                field = update.field.trim().take(80),
-                value = update.value.trim(),
-                sourceType = update.sourceType.trim().ifBlank { "user_report" },
-                sourceRef = update.sourceRef.trim().take(200),
-                occurredAt = update.occurredAt.trim().take(32),
-                confidence = update.confidence.trim().ifBlank { "medium" },
+                subjectId = update.subjectId,
+                field = update.field,
+                value = update.value,
+                sourceType = update.sourceType,
+                sourceRef = update.sourceRef,
+                occurredAt = update.occurredAt,
+                confidence = update.confidence,
                 updatedAt = System.currentTimeMillis()
             )
             if (existingIndex >= 0) s.items[existingIndex] = row else s.items.add(row)
@@ -144,33 +205,35 @@ class CoachMemoryStore internal constructor(
         save(s)
     }
 
+    /**
+     * The single authorized read gate for model context. Returns rows only
+     * while consent is enabled and auto-update is not paused; pausing stops
+     * writes and recall together. Short archives are kept whole — content is
+     * only dropped when it exceeds [maxChars].
+     */
     fun contextFor(subjectId: String?, maxChars: Int = 4000): String = synchronized(lock) {
         val s = load()
-        if (!s.enabled) return@synchronized ""
+        if (!s.enabled || s.paused) return@synchronized ""
         val relevant = s.items.filter {
             it.scope == MemoryScope.USER || (subjectId != null && it.subjectId == subjectId)
         }
+        if (relevant.isEmpty()) return@synchronized ""
         val ordered = relevant.sortedWith(compareBy<MemoryItem> {
             when (it.scope) { MemoryScope.USER -> 0; MemoryScope.OBJECT -> 1; MemoryScope.RELATIONSHIP -> 2;
                 MemoryScope.EVENT -> 3; MemoryScope.HYPOTHESIS -> 4 }
         }.thenByDescending { it.updatedAt })
         val sb = StringBuilder("【精简记忆（经用户授权；事实与推断分开）】\n")
+        var emitted = 0
         for (row in ordered) {
             val line = "${scopeLabel(row.scope)} ${row.field}：${row.value}" +
                 if (row.scope == MemoryScope.HYPOTHESIS) "（暂定，置信度 ${row.confidence}）" else ""
             if (sb.length + line.length + 1 > maxChars) break
             sb.append('•').append(line).append('\n')
+            emitted++
         }
-        if (sb.length < 40) "" else sb.toString()
+        if (emitted == 0) "" else sb.toString()
     }
 
-    private fun normalize(update: MemoryUpdate): MemoryUpdate? {
-        val value = clean(update.value) ?: return null
-        if (update.subjectId.isBlank() || update.field.isBlank()) return null
-        return update.copy(subjectId = update.subjectId.trim().take(100), field = update.field.trim().take(80),
-            value = value, sourceRef = update.sourceRef.trim().take(200), occurredAt = update.occurredAt.trim().take(32),
-            confidence = update.confidence.trim().lowercase().take(12))
-    }
 
     private fun clean(value: String): String? = value.replace('\u0000', ' ').trim().take(200)
         .takeIf { it.isNotBlank() }
@@ -246,7 +309,9 @@ class CoachMemoryStore internal constructor(
 
     private fun decodeItems(a: JSONArray): List<MemoryItem> = (0 until a.length()).mapNotNull { i ->
         val o = a.optJSONObject(i) ?: return@mapNotNull null
-        MemoryItem(o.optString("id"), MemoryScope.fromWire(o.optString("scope")),
+        // Unknown scopes on disk are skipped, never coerced into USER.
+        val scope = MemoryGate.scopeFromWire(o.optString("scope")) ?: return@mapNotNull null
+        MemoryItem(o.optString("id"), scope,
             o.optString("subjectId"), o.optString("field"), o.optString("value"),
             o.optString("sourceType"), o.optString("sourceRef"), o.optString("occurredAt"),
             o.optString("confidence"), o.optLong("updatedAt"))

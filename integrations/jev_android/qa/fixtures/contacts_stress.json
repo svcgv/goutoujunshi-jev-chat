@@ -1,0 +1,170 @@
+[
+  {
+    "id": "qa-contact-lin",
+    "name": "小林",
+    "aliases": [],
+    "apps": [
+      "chatlab-qa"
+    ],
+    "relationship": "约会中",
+    "notes": "小林提出周末看展；沟通直接，会给出具体时间。",
+    "stage": "合成回归",
+    "goal": "验证绑定与识别",
+    "autoSummary": "",
+    "updatedAt": 1796358000
+  },
+  {
+    "id": "qa-contact-zhou",
+    "name": "小周",
+    "aliases": [],
+    "apps": [
+      "chatlab-qa"
+    ],
+    "relationship": "跑友，可能发展",
+    "notes": "小周常约晨跑；互动稳定，尚无明确约会表达。",
+    "stage": "合成回归",
+    "goal": "验证绑定与识别",
+    "autoSummary": "",
+    "updatedAt": 1796358001
+  },
+  {
+    "id": "qa-contact-same-a",
+    "name": "同名对象",
+    "aliases": [],
+    "apps": [
+      "chatlab-qa"
+    ],
+    "relationship": "待确认",
+    "notes": "同名对象 A，合成测试档案。",
+    "stage": "合成回归",
+    "goal": "验证绑定与识别",
+    "autoSummary": "",
+    "updatedAt": 1796358002
+  },
+  {
+    "id": "qa-contact-same-b",
+    "name": "同名对象",
+    "aliases": [],
+    "apps": [
+      "chatlab-qa"
+    ],
+    "relationship": "待确认",
+    "notes": "同名对象 B，合成测试档案。",
+    "stage": "合成回归",
+    "goal": "验证绑定与识别",
+    "autoSummary": "",
+    "updatedAt": 1796358003
+  },
+  {
+    "id": "qa-contact-scroll-01",
+    "name": "滚动对象01",
+    "aliases": [],
+    "apps": [
+      "chatlab-qa"
+    ],
+    "relationship": "合成测试",
+    "notes": "用于验证联系人列表滚动。",
+    "stage": "合成回归",
+    "goal": "验证绑定与识别",
+    "autoSummary": "",
+    "updatedAt": 1796358004
+  },
+  {
+    "id": "qa-contact-scroll-02",
+    "name": "滚动对象02",
+    "aliases": [],
+    "apps": [
+      "chatlab-qa"
+    ],
+    "relationship": "合成测试",
+    "notes": "用于验证联系人列表滚动。",
+    "stage": "合成回归",
+    "goal": "验证绑定与识别",
+    "autoSummary": "",
+    "updatedAt": 1796358005
+  },
+  {
+    "id": "qa-contact-scroll-03",
+    "name": "滚动对象03",
+    "aliases": [],
+    "apps": [
+      "chatlab-qa"
+    ],
+    "relationship": "合成测试",
+    "notes": "用于验证联系人列表滚动。",
+    "stage": "合成回归",
+    "goal": "验证绑定与识别",
+    "autoSummary": "",
+    "updatedAt": 1796358006
+  },
+  {
+    "id": "qa-contact-scroll-04",
+    "name": "滚动对象04",
+    "aliases": [],
+    "apps": [
+      "chatlab-qa"
+    ],
+    "relationship": "合成测试",
+    "notes": "用于验证联系人列表滚动。",
+    "stage": "合成回归",
+    "goal": "验证绑定与识别",
+    "autoSummary": "",
+    "updatedAt": 1796358007
+  },
+  {
+    "id": "qa-contact-scroll-05",
+    "name": "滚动对象05",
+    "aliases": [],
+    "apps": [
+      "chatlab-qa"
+    ],
+    "relationship": "合成测试",
+    "notes": "用于验证联系人列表滚动。",
+    "stage": "合成回归",
+    "goal": "验证绑定与识别",
+    "autoSummary": "",
+    "updatedAt": 1796358008
+  },
+  {
+    "id": "qa-contact-scroll-06",
+    "name": "滚动对象06",
+    "aliases": [],
+    "apps": [
+      "chatlab-qa"
+    ],
+    "relationship": "合成测试",
+    "notes": "用于验证联系人列表滚动。",
+    "stage": "合成回归",
+    "goal": "验证绑定与识别",
+    "autoSummary": "",
+    "updatedAt": 1796358009
+  },
+  {
+    "id": "qa-contact-scroll-07",
+    "name": "滚动对象07",
+    "aliases": [],
+    "apps": [
+      "chatlab-qa"
+    ],
+    "relationship": "合成测试",
+    "notes": "用于验证联系人列表滚动。",
+    "stage": "合成回归",
+    "goal": "验证绑定与识别",
+    "autoSummary": "",
+    "updatedAt": 1796358010
+  },
+  {
+    "id": "qa-contact-scroll-08",
+    "name": "滚动对象08",
+    "aliases": [],
+    "apps": [
+      "chatlab-qa"
+    ],
+    "relationship": "合成测试",
+    "notes": "用于验证联系人列表滚动。",
+    "stage": "合成回归",
+    "goal": "验证绑定与识别",
+    "autoSummary": "",
+    "updatedAt": 1796358011
+  }
+]

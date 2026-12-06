@@ -1,6 +1,8 @@
 package com.jev.probe.coach
 
 import com.jev.probe.core.ChatSnapshot
+import org.json.JSONArray
+import org.json.JSONObject
 
 /** The four user-visible jobs the coach can perform. */
 enum class CoachTask(val wire: String) {
@@ -36,6 +38,9 @@ data class CoachRequest(
     val endMode: EndChatMode = EndChatMode.TEMPORARY_LEAVE,
     val background: String = "",
     val memoryContext: String = "",
+    val evidenceContext: String = "",
+    val evidenceCitations: Set<Int> = emptySet(),
+    val evidenceSessionId: String = "",
     val conversation: List<CoachMessage> = emptyList()
 )
 
@@ -64,6 +69,7 @@ data class CoachResponse(
     val rankingNotice: String? = null,
     val memoryUpdates: List<MemoryUpdate> = emptyList(),
     val memoryNotice: String? = null,
+    val references: List<CoachReference> = emptyList(),
     val error: String? = null
 ) {
     val hasSendableCopy: Boolean get() = candidates.any { it.text.isNotBlank() }
@@ -75,6 +81,40 @@ data class CoachCandidate(
     val reason: String = "",
     val tradeoff: String = ""
 )
+
+/**
+ * One knowledge section that was actually injected into the prompt the model
+ * received this turn. The coach UI renders exactly these as references and
+ * persists/retores only their section ids; it never re-searches the library.
+ */
+data class CoachReference(
+    val sectionId: String,
+    val title: String,
+    val documentPath: String,
+    val line: Int,
+    val endLine: Int
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("sectionId", sectionId).put("title", title).put("path", documentPath)
+        .put("line", line).put("endLine", endLine)
+
+    companion object {
+        fun fromJson(o: JSONObject): CoachReference? {
+            val id = o.optString("sectionId")
+            if (id.isBlank()) return null
+            return CoachReference(id, o.optString("title"), o.optString("path"),
+                o.optInt("line"), o.optInt("endLine"))
+        }
+
+        fun encode(rows: List<CoachReference>): JSONArray = JSONArray().apply {
+            rows.forEach { put(it.toJson()) }
+        }
+
+        fun decode(value: JSONArray?): List<CoachReference> = value?.let { a ->
+            (0 until a.length()).mapNotNull { a.optJSONObject(it)?.let(::fromJson) }
+        } ?: emptyList()
+    }
+}
 
 /** A proposed update is applied only when the user explicitly enabled distilled memory. */
 data class MemoryUpdate(

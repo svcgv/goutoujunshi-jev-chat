@@ -97,6 +97,10 @@ class MainActivity : AppCompatActivity() {
         container.addView(actionRow("问军师", "不依赖微信、悬浮窗或无障碍权限；可连续追问") {
             startActivity(Intent(this, CoachActivity::class.java))
         })
+        container.addView(actionRow("快速回复", "粘贴最近对话，立即拿到可发送的候选") {
+            startActivity(Intent(this, CoachActivity::class.java)
+                .putExtra(CoachActivity.EXTRA_TASK, "reply"))
+        })
         container.addView(actionRow("发起聊天", "初识、日常主动或隔一段时间重新联系") {
             startActivity(Intent(this, CoachActivity::class.java)
                 .putExtra(CoachActivity.EXTRA_TASK, "open")
@@ -107,6 +111,12 @@ class MainActivity : AppCompatActivity() {
                 .putExtra(CoachActivity.EXTRA_TASK, "end")
                 .putExtra(CoachActivity.EXTRA_END_MODE, "temporary_leave")
                 .putExtra(CoachActivity.EXTRA_AUTO_START, true))
+        })
+        container.addView(actionRow("聊天资料", "导入并核对聊天记录，查看证据") {
+            startActivity(Intent(this, EvidenceImportActivity::class.java))
+        })
+        container.addView(actionRow("军师资料库", "查看技能资料和参考内容") {
+            startActivity(Intent(this, SkillLibraryActivity::class.java))
         })
         container.addView(actionRow("记忆与隐私", "精简记忆 · 咨询原文 · 撤销与删除") {
             startActivity(Intent(this, MemoryActivity::class.java))

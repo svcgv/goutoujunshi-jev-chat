@@ -8,8 +8,16 @@ package com.jev.probe.overlay
  * must never open it — only an explicit tap does.
  */
 internal object OverlayVisibility {
-    fun bubbleVisible(hiddenForShot: Boolean): Boolean = !hiddenForShot
+    fun bubbleVisible(
+        hiddenForShot: Boolean,
+        foregroundAllowed: Boolean = true
+    ): Boolean = foregroundAllowed &&
+        OverlayWindowState(hiddenForShot = hiddenForShot).bubbleVisible
 
-    fun panelVisible(expanded: Boolean, hiddenForShot: Boolean): Boolean =
-        expanded && !hiddenForShot
+    fun panelVisible(
+        expanded: Boolean,
+        hiddenForShot: Boolean,
+        foregroundAllowed: Boolean = true
+    ): Boolean = foregroundAllowed &&
+        OverlayWindowState(expanded = expanded, hiddenForShot = hiddenForShot).panelVisible
 }

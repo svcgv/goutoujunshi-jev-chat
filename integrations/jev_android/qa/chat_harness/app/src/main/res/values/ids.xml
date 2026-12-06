@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item name="bkl" type="id" />
+    <item name="bkk" type="id" />
+    <item name="mjn" type="id" />
+    <item name="input" type="id" />
+</resources>

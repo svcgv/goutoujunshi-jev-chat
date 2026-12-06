@@ -1,0 +1,8 @@
+{"_type":"header","chatlab":{"version":"0.0.2","exportedAt":1795942800},"meta":{"name":"QA 多人比较群 JSONL","platform":"chatlab-qa","type":"group","groupId":"qa-group-jsonl","ownerId":"user-self"}}
+{"_type":"member","platformId":"user-self","accountName":"我"}
+{"_type":"member","platformId":"person-lin","accountName":"小林","aliases":["Lin"]}
+{"_type":"member","platformId":"person-zhou","accountName":"小周","aliases":["Zhou"]}
+{"_type":"message","platformMessageId":"jsonl-001","sender":"person-lin","accountName":"小林","timestamp":1795856400,"type":0,"content":"这周还有空吗？"}
+{"_type":"message","platformMessageId":"jsonl-002","sender":"person-zhou","accountName":"小周","timestamp":1795856500,"type":0,"content":"我周三晚上可以。"}
+{"_type":"message","platformMessageId":"jsonl-003","sender":"user-self","accountName":"我","timestamp":1795856600,"type":0,"content":"我确认一下时间。"}
+{"_type":"message","platformMessageId":"jsonl-004","sender":"person-lin","accountName":"小林","timestamp":1795856700,"type":80,"content":"系统：成员加入群聊"}

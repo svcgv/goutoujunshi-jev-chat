@@ -1,0 +1,115 @@
+{
+  "chatlab": {
+    "version": "0.0.2",
+    "exportedAt": 1795942800
+  },
+  "meta": {
+    "name": "QA 多人比较群",
+    "platform": "chatlab-qa",
+    "type": "group",
+    "groupId": "qa-group-multi",
+    "ownerId": "user-self"
+  },
+  "members": [
+    {
+      "platformId": "user-self",
+      "accountName": "我"
+    },
+    {
+      "platformId": "person-lin",
+      "accountName": "小林",
+      "aliases": ["Lin"],
+      "roles": ["比较对象"]
+    },
+    {
+      "platformId": "person-zhou",
+      "accountName": "小周",
+      "aliases": ["Zhou"],
+      "roles": ["比较对象"]
+    },
+    {
+      "platformId": "person-lin-work",
+      "accountName": "小林",
+      "groupNickname": "工作小林",
+      "aliases": ["Lin-Work"],
+      "roles": ["同名干扰"]
+    }
+  ],
+  "messages": [
+    {
+      "platformMessageId": "qa-msg-001",
+      "sender": "person-lin",
+      "accountName": "小林",
+      "timestamp": 1795856400,
+      "type": 0,
+      "content": "周末那家展还不错，你有空的话可以一起去。"
+    },
+    {
+      "platformMessageId": "qa-msg-002",
+      "sender": "user-self",
+      "accountName": "我",
+      "timestamp": 1795856580,
+      "type": 0,
+      "content": "听着可以，我看看周六下午。"
+    },
+    {
+      "platformMessageId": "qa-msg-003",
+      "sender": "person-zhou",
+      "accountName": "小周",
+      "groupNickname": "跑步小周",
+      "timestamp": 1795857000,
+      "type": 0,
+      "content": "周六早上还跑吗？我七点到。"
+    },
+    {
+      "platformMessageId": "qa-msg-004",
+      "sender": "person-lin-work",
+      "accountName": "小林",
+      "groupNickname": "工作小林",
+      "timestamp": 1795860000,
+      "type": 0,
+      "content": "文件我下午发你，和周末安排无关。"
+    },
+    {
+      "platformMessageId": "qa-msg-005",
+      "sender": "user-self",
+      "accountName": "我",
+      "timestamp": 1795860900,
+      "type": 0,
+      "content": "收到，工作那份邮件回我就行。"
+    },
+    {
+      "platformMessageId": "qa-msg-006",
+      "sender": "person-zhou",
+      "accountName": "小周",
+      "timestamp": 1795861200,
+      "type": 1,
+      "content": "路线截图"
+    },
+    {
+      "platformMessageId": "qa-msg-007",
+      "sender": "person-lin",
+      "accountName": "小林",
+      "timestamp": 1795861500,
+      "type": 20,
+      "content": null
+    },
+    {
+      "platformMessageId": "qa-msg-008",
+      "sender": "user-self",
+      "accountName": "我",
+      "timestamp": 1795941000,
+      "type": 0,
+      "content": "周六下午可以，展馆门口见。"
+    },
+    {
+      "platformMessageId": "qa-msg-009",
+      "sender": "person-lin",
+      "accountName": "小林",
+      "timestamp": 1795942800,
+      "type": 25,
+      "content": "好，那就两点。",
+      "replyToMessageId": "qa-msg-008"
+    }
+  ]
+}

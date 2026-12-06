@@ -5,6 +5,13 @@ import android.graphics.Rect
 /** One captured chat bubble. side is "me" (right) or "other" (left). */
 data class Msg(val side: String, val text: String)
 
+/** A user-confirmed, immutable speaker mapping for this reviewed snapshot. */
+data class SpeakerMapping(
+    val selfLabel: String = "我",
+    val targetLabel: String = "对方",
+    val confirmedAt: Long = System.currentTimeMillis()
+)
+
 /**
  * A bubble the node tree can locate but not read (Feishu draws its message text
  * itself). [rect] is in screen coordinates; [side] is what the tree could infer
@@ -43,7 +50,8 @@ data class ChatSnapshot(
      * when more rows follow, null when the app reports no collection metadata.
      * Only meaningful for the adapted chat apps.
      */
-    val listAtEnd: Boolean? = null
+    val listAtEnd: Boolean? = null,
+    val speakerMapping: SpeakerMapping? = null
 ) {
     val latestFrom: String? get() = messages.lastOrNull()?.side
 

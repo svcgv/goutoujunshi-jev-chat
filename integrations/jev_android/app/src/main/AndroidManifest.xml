@@ -44,8 +44,14 @@
             android:exported="false"
             android:windowSoftInputMode="adjustResize" />
 
+        <activity android:name=".EvidenceImportActivity" android:exported="false" />
+
         <activity
             android:name=".MemoryActivity"
+            android:exported="false" />
+
+        <activity
+            android:name=".SkillLibraryActivity"
             android:exported="false" />
 
         <activity

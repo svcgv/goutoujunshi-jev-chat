@@ -9,6 +9,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.Display
+import android.view.accessibility.AccessibilityNodeInfo
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -35,7 +36,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 class ScreenCapture(
     private val service: AccessibilityService,
     private val hideOverlay: () -> Unit = {},
-    private val restoreOverlay: () -> Unit = {}
+    private val restoreOverlay: () -> Unit = {},
+    /** Prefer a specific application window after the overlay releases focus. */
+    private val windowForShot: () -> AccessibilityNodeInfo? = { service.rootInActiveWindow }
 ) {
 
     sealed class Result {
@@ -97,13 +100,22 @@ class ScreenCapture(
         // protected window during a transition). Without this the overlay stays
         // INVISIBLE and the caller's busy flag is stuck until the service dies.
         val timeout = Runnable { finish(Result.Failed(CODE_TIMEOUT, humanMessage(CODE_TIMEOUT))) }
+        var expectedWindow: AccessibilityNodeInfo? = null
         val cb = object : AccessibilityService.TakeScreenshotCallback {
             override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
                 main.removeCallbacks(timeout)
                 // Already timed out: this result is void. Drop the buffer (never
                 // leak it) and do not touch the caller a second time.
                 if (done.get()) { runCatching { result.hardwareBuffer.close() }; return }
-                finish(toBitmap(result, windowBounds))
+                val converted = toBitmap(result, windowBounds)
+                val expected = expectedWindow
+                if (converted is Result.Ok && windowBounds == null && expected != null &&
+                    !captureMatchesWindow(converted, expected)) {
+                    converted.bitmap.recycle()
+                    finish(Result.Failed(CODE_INTERNAL, "截屏失败：画面不是当前聊天窗口"))
+                } else {
+                    finish(converted)
+                }
             }
             override fun onFailure(errorCode: Int) {
                 main.removeCallbacks(timeout)
@@ -115,7 +127,8 @@ class ScreenCapture(
         // some OEM builds that refuse a whole-display capture. Fall back to the
         // display shot when the window id is unknown or the call is unavailable.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val node = runCatching { service.rootInActiveWindow }.getOrNull()
+            val node = runCatching { windowForShot() }.getOrNull()
+            expectedWindow = node
             val windowId = node?.windowId
             if (windowId != null && windowId != -1) {
                 windowBounds = runCatching {
@@ -134,11 +147,27 @@ class ScreenCapture(
             }
         }
         try {
+            if (expectedWindow == null) {
+                expectedWindow = runCatching { windowForShot() }.getOrNull()
+            }
             service.takeScreenshot(Display.DEFAULT_DISPLAY, exec, cb)
             main.postDelayed(timeout, TIMEOUT_MS)
         } catch (e: Throwable) {
             finish(Result.Failed(CODE_INTERNAL, "截屏失败：${e.javaClass.simpleName}"))
         }
+    }
+
+    /** Verify that the whole-display fallback did not capture a foreign window. */
+    @Suppress("DEPRECATION")
+    private fun captureMatchesWindow(result: Result.Ok, expected: AccessibilityNodeInfo): Boolean {
+        val origin = runCatching { expected.window?.let { window ->
+            Rect().also { window.getBoundsInScreen(it) }.let { it.left to it.top }
+        } }.getOrNull() ?: return false
+        if (result.originX != origin.first || result.originY != origin.second) return false
+        val expectedWidth = runCatching { expected.window?.let { window ->
+            Rect().also { window.getBoundsInScreen(it) }.width()
+        } }.getOrNull() ?: return false
+        return expectedWidth > 0 && kotlin.math.abs(result.scaleX - result.bitmap.width / expectedWidth.toFloat()) < 0.01f
     }
 
     /**

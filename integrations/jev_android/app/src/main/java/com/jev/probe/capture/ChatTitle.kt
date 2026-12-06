@@ -24,13 +24,18 @@ internal object ChatTitle {
      */
     fun pick(lines: List<Pair<String, Int>>): String? =
         lines.asSequence()
-            .map { (raw, _) -> clean(raw) }
-            .filter { it != null }
-            .map { it!! }
-            .filter { it !in REJECT }
+            .mapNotNull { (raw, _) -> fromNode(raw, null) }
             .firstOrNull()
 
-    private fun clean(raw: String): String? {
+    /** Prefer visible text, then the accessibility description exposed by some builds. */
+    fun fromNode(text: String?, contentDescription: String?): String? {
+        val visible = clean(text)?.takeUnless { it in REJECT }
+        if (visible != null) return visible
+        return clean(contentDescription)?.takeUnless { it in REJECT }
+    }
+
+    private fun clean(raw: String?): String? {
+        if (raw == null) return null
         val t = raw.trim().trimStart(*LEADING.toCharArray()).trimEnd(*LEADING.toCharArray()).trim()
         if (t.isEmpty() || t.length > 24) return null
         // A pure timestamp or a member count on its own is not a name.

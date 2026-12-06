@@ -15,6 +15,8 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import com.jev.probe.coach.CoachMemoryStore
 import com.jev.probe.coach.ConsultationStore
+import com.jev.probe.coach.MemoryGate
+import com.jev.probe.coach.MemoryScope
 import com.jev.probe.coach.MemoryItem
 import kotlin.math.roundToInt
 
@@ -23,6 +25,9 @@ class MemoryActivity : AppCompatActivity() {
     private lateinit var memory: CoachMemoryStore
     private lateinit var transcripts: ConsultationStore
     private lateinit var container: LinearLayout
+
+    /** null shows every subject; otherwise only this subject id is listed. */
+    private var visibleSubject: String? = null
 
     private val accent = Color.parseColor("#2B5245")
     private val ink = Color.parseColor("#111827")
@@ -55,6 +60,10 @@ class MemoryActivity : AppCompatActivity() {
         container.addView(section("精简长期记忆"))
         container.addView(card(if (status.enabled) "已同意" else "未启用",
             "只保存会影响未来建议的短字段和关键事件；单条不超过 200 字，可查看、纠正、暂停、撤销和删除。"))
+        if (status.enabled && status.paused)
+            container.addView(hint("已暂停自动更新：期间不写入，召回也停用；恢复后继续。"))
+        if (!status.enabled && status.items.isNotEmpty())
+            container.addView(hint("已撤回同意：模型不再读取这些记忆；保留了 ${status.items.size} 条资料，可查看、删除或重新同意。"))
         if (!status.enabled) {
             container.addView(primary("同意并在本机启用") {
                 confirm("启用精简记忆", "启用后每轮会自动更新稳定信息和关键事件，并提示变更。你可以随时暂停或撤销。") {
@@ -88,8 +97,15 @@ class MemoryActivity : AppCompatActivity() {
 
         if (status.items.isNotEmpty()) {
             container.addView(section("已保存 ${status.items.size} 项"))
-            val grouped = status.items.sortedWith(compareBy<MemoryItem> { it.subjectId }.thenByDescending { it.updatedAt })
-            grouped.forEach { container.addView(memoryCard(it)) }
+            val subjects = memory.subjects()
+            if (subjects.size > 1) container.addView(subjectChips(subjects))
+            val shown = status.items.filter { visibleSubject == null || it.subjectId == visibleSubject }
+            subjects.filter { visibleSubject == null || it == visibleSubject }.forEach { subject ->
+                val rows = shown.filter { it.subjectId == subject }
+                container.addView(line(subjectHeader(subject, rows.size), 14f, ink, true)
+                    .apply { setPadding(0, dp(10), 0, dp(2)) })
+                rows.sortedByDescending { it.updatedAt }.forEach { container.addView(memoryCard(it)) }
+            }
         }
 
         container.addView(section("军师咨询原文"))
@@ -107,12 +123,47 @@ class MemoryActivity : AppCompatActivity() {
         container.addView(card("由聊天记录开关控制", "现有联系人的核对历史仍由“记录聊天历史”开关管理；本次升级不会自动扩大旧授权。"))
     }
 
-    private fun memoryCard(item: MemoryItem): TextView = TextView(this).apply {
-        val scope = when (item.scope.name) {
-            "USER" -> "用户"; "OBJECT" -> "对象"; "RELATIONSHIP" -> "关系"
-            "EVENT" -> "事件"; else -> "暂定"
+    private fun subjectHeader(subjectId: String, count: Int): String = when (subjectId) {
+        MemoryGate.USER_SUBJECT_ID -> "用户档案（$count 条）"
+        else -> "对象 $subjectId（$count 条）"
+    }
+
+    /** Multi-object selection: tap a chip to show only that subject's archive. */
+    private fun subjectChips(subjects: List<String>): android.widget.HorizontalScrollView {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, dp(2))
         }
-        text = "$scope · ${item.field}\n${item.value}\n来源 ${item.sourceType} · 更新可纠正"
+        val choices = listOf<Pair<String?, String>>(null to "全部") +
+            subjects.map { subject ->
+                subject to if (subject == MemoryGate.USER_SUBJECT_ID) "用户" else subject
+            }
+        choices.forEach { (subject, label) ->
+            val selected = visibleSubject == subject
+            row.addView(TextView(this).apply {
+                text = label
+                textSize = 13f
+                setTextColor(if (selected) Color.WHITE else ink)
+                background = round(dp(14), if (selected) accent else Color.WHITE, !selected)
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                    .apply { marginEnd = dp(7) }
+                setOnClickListener {
+                    visibleSubject = subject
+                    render()
+                }
+            })
+        }
+        return android.widget.HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(row)
+        }
+    }
+
+    private fun memoryCard(item: MemoryItem): TextView = TextView(this).apply {
+        text = listOfNotNull(scopeLabel(item.scope), item.field, item.value).joinToString("\n") +
+            "\n" + provenanceLine(item)
         textSize = 13f; setTextColor(ink); background = round(dp(12), Color.WHITE, false)
         setPadding(dp(12), dp(10), dp(12), dp(10))
         val params = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
@@ -135,6 +186,23 @@ class MemoryActivity : AppCompatActivity() {
                 }.setNegativeButton("取消", null).show()
             true
         }
+    }
+
+    private fun scopeLabel(scope: MemoryScope): String = when (scope) {
+        MemoryScope.USER -> "用户"
+        MemoryScope.OBJECT -> "对象"
+        MemoryScope.RELATIONSHIP -> "关系"
+        MemoryScope.EVENT -> "事件"
+        MemoryScope.HYPOTHESIS -> "暂定"
+    }
+
+    /** What a row claims about its origin, in words the user can check. */
+    private fun provenanceLine(item: MemoryItem): String {
+        val parts = mutableListOf("来源 ${item.sourceType}")
+        if (item.sourceRef.startsWith("msg:")) parts.add("绑定 ${item.sourceRef}")
+        else if (item.sourceRef.startsWith("user:")) parts.add("关联 ${item.sourceRef}")
+        if (item.scope == MemoryScope.HYPOTHESIS) parts.add("暂定 · 置信 ${item.confidence}")
+        return parts.joinToString(" · ")
     }
 
     private fun confirm(title: String, message: String, block: () -> Unit) {

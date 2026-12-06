@@ -1,0 +1,26 @@
+[
+  {
+    "id": "qa-contact-lin",
+    "name": "小林",
+    "aliases": ["Lin"],
+    "apps": ["chatlab-qa"],
+    "relationship": "约会中",
+    "notes": "小林提出周末看展；沟通直接，会给出具体时间。",
+    "stage": "互相了解",
+    "goal": "确认周末安排",
+    "autoSummary": "",
+    "updatedAt": 1796358000
+  },
+  {
+    "id": "qa-contact-zhou",
+    "name": "小周",
+    "aliases": ["Zhou"],
+    "apps": ["chatlab-qa"],
+    "relationship": "跑友，可能发展",
+    "notes": "小周常约晨跑；互动稳定，尚无明确约会表达。",
+    "stage": "朋友",
+    "goal": "观察是否适合单独约会",
+    "autoSummary": "",
+    "updatedAt": 1796358000
+  }
+]
